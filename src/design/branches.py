@@ -76,6 +76,33 @@ class Branch:
     # ветки»): пулы кандидатов ветки стратифицируются по сумме группы.
     # None → наследовать проектные группы раннера; [] → явно без стратификации.
     sampling_groups: Optional[List[List[str]]] = None
+    # -- iter110: карточка продукта и многопродуктовая защита данных --------
+    # description / tags — описание продукта/ТЗ и теги классификации.
+    # region_bounds — опциональная субобласть ветки в ФИЗИЧЕСКИХ единицах
+    # {var_name: (lo, hi)} (mixture доли и/или process физика); None ⇒ ветка
+    # работает по общей области проекта. Позволяет вести 5–10+ продуктов в
+    # одном проекте без разрушительного глобального move_region.
+    # x_best_real — лучший измеренный рецепт в ФИЗИЧЕСКИХ единицах {var: val}
+    # (не дрейфует при move_region / смене границ схемы).
+    # best_point_index — индекс лучшей измеренной точки в runner.points.
+    description: str = ""
+    tags: List[str] = field(default_factory=list)
+    region_bounds: Optional[Dict[str, Tuple[float, float]]] = None
+    x_best_real: Optional[Dict[str, float]] = None
+    best_point_index: Optional[int] = None
+
+    def goal_snapshot(self) -> Dict[str, object]:
+        """iter110: сериализуемый снимок целей, порога и субобласти ветки."""
+        snap: Dict[str, object] = {
+            "goal": {k: asdict(v) for k, v in self.goal.items()},
+            "satisfy_at": float(self.satisfy_at),
+        }
+        if self.region_bounds is not None:
+            snap["region_bounds"] = {
+                str(k): [float(v[0]), float(v[1])]
+                for k, v in self.region_bounds.items()
+            }
+        return snap
 
 
 
@@ -122,7 +149,7 @@ class Branch:
 
     # -- (de)serialisation --------------------------------------------
     def to_state(self) -> dict:
-        return {
+        out = {
             "id": self.id, "name": self.name,
             "goal": {k: asdict(v) for k, v in self.goal.items()},
             "budget": int(self.budget), "spent": int(self.spent),
@@ -135,11 +162,36 @@ class Branch:
             "sampling_groups": ([list(g) for g in self.sampling_groups]
                                 if self.sampling_groups is not None else None),
         }
+        # iter110: строго аддитивные поля — пишутся только при наличии либо
+        # всегда нейтрально, сохраняя 100% обратную совместимость старых сейвов.
+        if self.description:
+            out["description"] = str(self.description)
+        if self.tags:
+            out["tags"] = [str(t) for t in self.tags]
+        if self.region_bounds is not None:
+            out["region_bounds"] = {
+                str(k): [float(v[0]), float(v[1])]
+                for k, v in self.region_bounds.items()
+            }
+        if self.x_best_real is not None:
+            out["x_best_real"] = {str(k): float(v)
+                                  for k, v in self.x_best_real.items()}
+        if self.best_point_index is not None:
+            out["best_point_index"] = int(self.best_point_index)
+        return out
 
     @classmethod
     def from_state(cls, d: Mapping) -> "Branch":
         goal = {k: DesirabilitySpec(**dict(v)) for k, v in d.get("goal", {}).items()}
         xb = d.get("x_best")
+        rb_raw = d.get("region_bounds")
+        rb = ({str(k): (float(v[0]), float(v[1])) for k, v in rb_raw.items()}
+              if isinstance(rb_raw, Mapping) else None)
+        xbr_raw = d.get("x_best_real")
+        xbr = ({str(k): float(v) for k, v in xbr_raw.items()}
+               if isinstance(xbr_raw, Mapping) else None)
+        bpi_raw = d.get("best_point_index")
+        bpi = int(bpi_raw) if bpi_raw is not None else None
         return cls(
             id=d["id"], name=d.get("name", d["id"]), goal=goal,
             budget=int(d.get("budget", 10)), spent=int(d.get("spent", 0)),
@@ -154,6 +206,11 @@ class Branch:
             sampling_groups=(
                 [list(g) for g in d["sampling_groups"]]
                 if d.get("sampling_groups") is not None else None),
+            description=str(d.get("description", "") or ""),
+            tags=[str(t) for t in (d.get("tags") or [])],
+            region_bounds=rb,
+            x_best_real=xbr,
+            best_point_index=bpi,
         )
 
 

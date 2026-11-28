@@ -37,7 +37,8 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
 from ..core.schema_evolution import (KNOWN_CONSTANT, evolve_schema,
-                                      known_constant)
+                                      known_constant, migrate_point,
+                                      point_in_region)
 from ..design.branches import (ROLE_OPTIMIZED, ROLE_PRICE_INPUT, ROLE_REFERENCE,
                                 ROLE_PRIORITY)
 from ..optimize.desirability import Desirability, DesirabilitySpec
@@ -46,7 +47,8 @@ from ..optimize.desirability import Desirability, DesirabilitySpec
 # campaign_state тянет mixture_process_runner, но НЕ campaign — цикла нет.
 from . import campaign_state as cs
 # iter98: желательность измеренных точек при непроведённых измерениях (NaN).
-from .mixture_process_runner import measured_desirability
+from .mixture_process_runner import (EXCLUDED_RESPONSES_TAG,
+                                     measured_desirability)
 
 
 # ----------------------------------------------------------------------
@@ -701,6 +703,13 @@ class CampaignController:
             "goal": {k: replace(v) for k, v in (br.goal or {}).items()},
             "d_best": float(br.d_best),
             "x_best": (list(br.x_best) if br.x_best is not None else None),
+            "x_best_real": (dict(br.x_best_real)
+                            if getattr(br, "x_best_real", None) is not None
+                            else None),
+            "best_point_index": getattr(br, "best_point_index", None),
+            "region_bounds": (dict(br.region_bounds)
+                              if getattr(br, "region_bounds", None) is not None
+                              else None),
             "cost": (dict(cost) if cost is not None else None),
             "chance": (dict(chance) if chance is not None else None),
             "gate": (dict(gate) if gate is not None else None),
@@ -711,6 +720,14 @@ class CampaignController:
         br.goal = {k: replace(v) for k, v in snap["goal"].items()}
         br.d_best = float(snap["d_best"])
         br.x_best = (list(snap["x_best"]) if snap["x_best"] is not None else None)
+        if "x_best_real" in snap:
+            br.x_best_real = (dict(snap["x_best_real"])
+                              if snap["x_best_real"] is not None else None)
+        if "best_point_index" in snap:
+            br.best_point_index = snap["best_point_index"]
+        if "region_bounds" in snap:
+            br.region_bounds = (dict(snap["region_bounds"])
+                                if snap["region_bounds"] is not None else None)
         if hasattr(self.runner, "_branch_cost"):
             if snap["cost"] is not None:
                 self.runner._branch_cost[branch_id] = dict(snap["cost"])
@@ -735,31 +752,72 @@ class CampaignController:
     # -- per-branch re-score (оценка под текущий объектив, не правда) --
     def _rescore(self, branch_id: str) -> None:
         """Пересчитать ``d_best``/``x_best`` ветки по ОБЩЕЙ базе под ТЕКУЩИЙ
-        объектив (goal + цена). Меняется ОЦЕНКА, не измеренные Y (И-1)."""
+        объектив (goal + цена + субобласть ветки). Меняется ОЦЕНКА, не Y (И-1)."""
         runner = self.runner
         br = runner.branches[branch_id]
         if not br.goal or runner.X is None or runner.Y is None \
                 or len(runner.X) == 0:
             return
+        # Активные точки и их исходные индексы в runner.points (для excluded и
+        # субобласти ветки + записи best_point_index).
+        act_indices: List[int] = []
+        act_mig = []
+        if getattr(runner, "points", None) and hasattr(runner, "schema_history"):
+            for idx, src in enumerate(runner.points):
+                old = runner.schema_history.get(src.schema_version)
+                mig = migrate_point(src, old, runner.current_schema)
+                if mig is None or not point_in_region(mig, runner.current_schema):
+                    continue
+                act_indices.append(idx)
+                act_mig.append(mig)
+        has_pts = len(act_mig) == len(runner.X)
+
         specs = dict(br.goal)
-        meas = {n: np.asarray(runner.Y[:, runner.prop_index[n]], float)
-                for n in br.goal}
+        meas = {}
+        for n in br.goal:
+            col = np.asarray(runner.Y[:, runner.prop_index[n]], float).copy()
+            if has_pts:
+                for k, pt in enumerate(act_mig):
+                    if n in (pt.origin_tag.get(EXCLUDED_RESPONSES_TAG) or {}):
+                        col[k] = np.nan
+            meas[n] = col
         cfg = (runner._branch_cost.get(branch_id)
                if hasattr(runner, "_branch_cost") else None)
         if cfg is not None:
             pc = np.asarray(cfg["price_fn"](runner.X), float).ravel()
-            rho = np.asarray(runner.Y[:, runner.prop_index[cfg["rho_property"]]],
-                             float)
+            rho_nm = cfg["rho_property"]
+            rho = np.asarray(runner.Y[:, runner.prop_index[rho_nm]],
+                             float).copy()
+            if has_pts:
+                for k, pt in enumerate(act_mig):
+                    if rho_nm in (pt.origin_tag.get(EXCLUDED_RESPONSES_TAG) or {}):
+                        rho[k] = np.nan
             meas[cfg["cost_name"]] = pc * rho
             specs[cfg["cost_name"]] = cfg["cost_spec"]
-        # iter98: NaN (измерение не проводилось) ⇒ точка не претендует на
-        # рекорд — тот же контракт, что у commit_measured.
+        # iter98: NaN (измерение не проводилось или мягкий выброс) ⇒ d = 0.
         d = measured_desirability(specs, meas)
+        # iter110: если у ветки задана субобласть region_bounds, точки вне её
+        # не могут стать рекордом этой ветки (но остаются у остальных веток).
+        if has_pts and getattr(br, "region_bounds", None) \
+                and hasattr(runner, "branch_region_schema"):
+            br_sch = runner.branch_region_schema(branch_id)
+            in_sub = np.asarray(
+                [point_in_region(pt, br_sch) for pt in act_mig], dtype=bool)
+            d = np.where(in_sub, d, 0.0)
         if d.size == 0:
             return
         bi = int(np.argmax(d))
         br.d_best = float(d[bi])
-        br.x_best = runner._to_full(runner.X[bi]).tolist()
+        if br.d_best > 0.0:
+            br.x_best = runner._to_full(runner.X[bi]).tolist()
+            if hasattr(runner, "_coords_cur_to_real_dict"):
+                br.x_best_real = runner._coords_cur_to_real_dict(runner.X[bi])
+            if has_pts:
+                br.best_point_index = int(act_indices[bi])
+        else:
+            br.x_best = None
+            br.x_best_real = None
+            br.best_point_index = None
         br.refresh_status()
 
     def _x_opt(self, branch_id: str) -> Optional[List[float]]:
@@ -992,7 +1050,9 @@ class CampaignController:
 
     def commit_measured(self, branch_id: str, X: Any, Y: Any, *,
                         covariates: Optional[Any] = None,
-                        missing_reasons: Optional[Any] = None
+                        missing_reasons: Optional[Any] = None,
+                        notes: Optional[Any] = None,
+                        material_lots: Optional[Any] = None
                         ) -> Dict[str, Any]:
         """§17.2: зафиксировать ВНЕСЁННЫЕ Y предложенных точек ветки.
 
@@ -1002,10 +1062,13 @@ class CampaignController:
         Вторая половина ручного цикла «предложить → зафиксировать Y».
         ``covariates`` (P3.1) — необязательная per-point телеметрия прогона.
         ``missing_reasons`` (iter98) — причины непроведённых измерений (NaN в Y).
+        ``notes`` / ``material_lots`` (iter110) — паспорт точек.
         """
         out = self.runner.commit_measured(branch_id, X, Y,
                                           covariates=covariates,
-                                          missing_reasons=missing_reasons)
+                                          missing_reasons=missing_reasons,
+                                          notes=notes,
+                                          material_lots=material_lots)
         self._undo.clear()
         return out
 
@@ -1020,7 +1083,9 @@ class CampaignController:
 
     def commit_seed(self, X: Any, Y: Any, *,
                     covariates: Optional[Any] = None,
-                    missing_reasons: Optional[Any] = None) -> Dict[str, Any]:
+                    missing_reasons: Optional[Any] = None,
+                    notes: Optional[Any] = None,
+                    material_lots: Optional[Any] = None) -> Dict[str, Any]:
         """§17.4: зафиксировать ВНЕСЁННЫЕ Y стартового seed-дизайна.
 
         Проброс в :meth:`MixtureProcessRunner.commit_seed`: точки в ОБЩУЮ базу
@@ -1028,9 +1093,12 @@ class CampaignController:
         поэтому дно undo запечатывается (как :meth:`commit_measured`).
         ``covariates`` (P3.1) — необязательная per-point телеметрия прогона.
         ``missing_reasons`` (iter98) — причины непроведённых измерений (NaN в Y).
+        ``notes`` / ``material_lots`` (iter110) — паспорт точек.
         """
         out = self.runner.commit_seed(X, Y, covariates=covariates,
-                                      missing_reasons=missing_reasons)
+                                      missing_reasons=missing_reasons,
+                                      notes=notes,
+                                      material_lots=material_lots)
         self._undo.clear()
         return out
 
@@ -1144,6 +1212,61 @@ class CampaignController:
             self._rescore(bid)
         self._undo.clear()
         return out
+
+    # -- iter110: паспорт точки и многопродуктовые ветки ----------------------
+    def set_point_note(self, point_index: int,
+                       note: Optional[str]) -> Dict[str, Any]:
+        """iter110: записать/очистить заметку оператора по точке."""
+        return self.runner.set_point_note(point_index, note)
+
+    def set_point_material_lots(self, point_index: int,
+                                lots: Optional[Dict[str, str]]) -> Dict[str, Any]:
+        """iter110: записать/уточнить per-point снимок лотов сырья."""
+        return self.runner.set_point_material_lots(point_index, lots)
+
+    def exclude_point_response(self, point_index: int, response: str,
+                               reason: str) -> Dict[str, Any]:
+        """iter110: мягко исключить выброс (сырое Y сохраняется), пересчитать ветки."""
+        out = self.runner.exclude_response(point_index, response, reason)
+        for bid in list(getattr(self.runner, "branches", {}) or {}):
+            self._rescore(bid)
+        self._undo.clear()
+        return out
+
+    def include_point_response(self, point_index: int,
+                               response: str) -> Dict[str, Any]:
+        """iter110: вернуть мягко исключённую ячейку в обучение и пересчитать ветки."""
+        out = self.runner.include_response(point_index, response)
+        for bid in list(getattr(self.runner, "branches", {}) or {}):
+            self._rescore(bid)
+        self._undo.clear()
+        return out
+
+    def set_branch_region(self, branch_id: str,
+                          bounds: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """iter110: задать/снять субобласть ветки в физике (обратимо через undo)."""
+        if branch_id not in self.runner.branches:
+            raise KeyError(f"Нет ветки '{branch_id}'.")
+
+        def _mut():
+            self.runner.set_branch_region(branch_id, bounds)
+
+        out = self._apply("set_branch_region", branch_id, None, _mut)
+        br = self.runner.branches[branch_id]
+        out["region_bounds"] = (dict(br.region_bounds)
+                                if br.region_bounds is not None else None)
+        return out
+
+    def update_branch_meta(self, branch_id: str, *,
+                           name: Optional[str] = None,
+                           description: Optional[str] = None,
+                           tags: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """iter110: обновить карточку продукта ветки (имя, описание, теги)."""
+        br = self.runner.update_branch_meta(
+            branch_id, name=name, description=description, tags=tags)
+        return {"op": "update_branch_meta", "branch_id": branch_id,
+                "name": br.name, "description": br.description,
+                "tags": list(br.tags)}
 
     # -- §17.5 (Ш4) РУЧНОЕ создание ветки: мультицель + роли + ценовая нога --
     def _default_rho_goal_spec(self, rho: str) -> DesirabilitySpec:

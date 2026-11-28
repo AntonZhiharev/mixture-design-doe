@@ -94,6 +94,16 @@ from ..optimize.desirability import (ChanceConstraint, Desirability,
 #: ``{отклик: "почему не измерено"}`` — рядом с ``covariates``/``block``.
 MISSING_REASONS_TAG = "missing_reasons"
 
+#: iter110: ключи паспорта точки в ``DataPoint.origin_tag`` (строго аддитивно):
+#:   * ``material_lots`` — снимок партий сырья на момент фиксации опыта;
+#:   * ``note`` — текстовая заметка оператора/технолога;
+#:   * ``excluded_responses`` — мягкий флаг выброса ``{отклик: причина}``:
+#:     сырое число в ``DataPoint.Y`` сохраняется, но суррогаты, CV и
+#:     ``measured_desirability`` пропускают помеченную ячейку.
+MATERIAL_LOTS_TAG = "material_lots"
+POINT_NOTE_TAG = "note"
+EXCLUDED_RESPONSES_TAG = "excluded_responses"
+
 #: iter104: ОБЛАСТЬ ОБУЧЕНИЯ суррогата отклика (REBUILD_SPEC §16.2.1.5).
 #: ``active`` — активный пул (точки внутри текущей области, как ``X``/``Y``);
 #: ``history`` — вся история проекта, мигрированная к текущей схеме, включая
@@ -1108,10 +1118,39 @@ class MixtureProcessRunner:
         full = np.vstack([self._to_full(r) for r in Xc])
         return np.atleast_2d(self.oracle.evaluate(full))
 
+    def _coords_cur_to_real_dict(self, coords_cur: np.ndarray) -> Dict[str, float]:
+        """iter110: вектор текущей схемы → словарь физических значений ``{var: val}``.
+
+        Mixture-компоненты — доли (как есть; отсутствующие из полной схемы — 0.0),
+        process-оси — физические единицы через ``pb.from_code`` (независимо от
+        последующих ``move_region``).
+        """
+        coords_cur = np.asarray(coords_cur, float).ravel()
+        out: Dict[str, float] = {}
+        mix_cur = coords_cur[:self.q]
+        for j, nm in enumerate(self.current_schema.mixture_names):
+            out[str(nm)] = float(mix_cur[j])
+        if self._full_mix is not None:
+            for nm in self._full_mix.names:
+                out.setdefault(str(nm), 0.0)
+        if self.d > 0:
+            proc_real = self._proc_code_to_real(coords_cur[self.q:self.q + self.d])
+            for j, nm in enumerate(self.current_schema.process_names):
+                out[str(nm)] = float(proc_real[j])
+        if self._full_proc is not None:
+            # отсутствующие в текущей фазе process-оси — на baseline в физике
+            base_full = self.baseline[self.q_full:self.q_full + self.d_full]
+            base_real = self._full_proc.from_code(base_full)
+            for j, nm in enumerate(self._full_proc.names):
+                out.setdefault(str(nm), float(base_real[j]))
+        return out
+
     def _make_point(self, coords_cur: np.ndarray, y_row: np.ndarray,
                     origin: str, block: Optional[int] = None,
                     covariates: Optional[Mapping[str, float]] = None,
-                    missing_reasons: Optional[Mapping[str, str]] = None
+                    missing_reasons: Optional[Mapping[str, str]] = None,
+                    note: Optional[str] = None,
+                    material_lots: Optional[Mapping[str, str]] = None
                     ) -> DataPoint:
         coords_cur = np.asarray(coords_cur, float).ravel()
         X: Dict[str, List[float]] = {}
@@ -1130,7 +1169,8 @@ class MixtureProcessRunner:
         for i, name in enumerate(self.property_names):
             v = float(y_row[i])
             Y[name] = MISSING if not np.isfinite(v) else v
-        tag = {"origin": origin, "schema_version": self.current_schema_version}
+        tag: Dict[str, Any] = {"origin": origin,
+                               "schema_version": self.current_schema_version}
         # iter98: ПРИЧИНА непроведённого измерения — per-point метаданные
         # (как covariates): «образец не получен, SurfaceQuality=1». Через
         # полгода «почему не измерено» важнее «что». Пишется только для
@@ -1156,6 +1196,21 @@ class MixtureProcessRunner:
         if covariates:
             tag["covariates"] = {str(k): float(v)
                                  for k, v in covariates.items()}
+        # iter110: снимок партий сырья на момент фиксации опыта (per-point
+        # snapshot), чтобы смена лота сырья в кампании не перезаписывала
+        # прошлое уже измеренных опытов.
+        lots_src = (material_lots if material_lots is not None
+                    else (self.material_lots or None))
+        if lots_src:
+            lots_clean = {str(k): str(v).strip()
+                          for k, v in lots_src.items()
+                          if str(v or "").strip()}
+            if lots_clean:
+                tag[MATERIAL_LOTS_TAG] = lots_clean
+        # iter110: текстовая заметка оператора/технолога по точке
+        note_s = str(note or "").strip() if note is not None else ""
+        if note_s:
+            tag[POINT_NOTE_TAG] = note_s
         return DataPoint(schema_version=self.current_schema_version,
                          X=X, Y=Y, origin_tag=tag)
 
@@ -1274,6 +1329,13 @@ class MixtureProcessRunner:
              for p in mig], float)
         self.origin = [p.origin_tag.get("origin", "seed") for p in mig]
 
+    def _not_excluded_mask(self, points: Sequence[DataPoint],
+                           prop_name: str) -> np.ndarray:
+        """iter110: булева маска «ячейка НЕ помечена как мягкий выброс»."""
+        return np.asarray(
+            [prop_name not in (p.origin_tag.get(EXCLUDED_RESPONSES_TAG) or {})
+             for p in points], dtype=bool)
+
     # ------------------------------------------------------------------
     # Общая модель проекта (GP на каждое свойство, составные координаты)
     # ------------------------------------------------------------------
@@ -1295,24 +1357,31 @@ class MixtureProcessRunner:
         области после ``move_region``. Кэши ``X``/``Y`` остаются активным
         пулом в обоих случаях: измеренный рекорд ветки (``d_best``) обязан
         лежать в области — область обучения на это не влияет.
+
+        iter110: мягко исключённые выбросы (``origin_tag["excluded_responses"]``)
+        пропускаются при обучении суррогата, но сырое число в ``DataPoint.Y``
+        и ``self.Y`` сохраняется без искажений.
         """
         self._rebuild_arrays()
         if self.X is None or len(self.X) == 0:
             raise RuntimeError("Нет данных: сначала seed_initial().")
         self.surrogates = {}
         self._surrogate_n_train: Dict[str, int] = {}
+        act_pts = self._migrated_points()
         hist: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+        hist_pts: Optional[List[DataPoint]] = None
         hist_blocks: Optional[np.ndarray] = None
         act_blocks = np.asarray(self.point_blocks(), dtype=int)
         for i, name in enumerate(self.property_names):
             if self.training_scope(name) == SCOPE_HISTORY:
                 if hist is None:            # лениво: история нужна не всегда
                     hist = self._history_arrays()
+                    hist_pts = self._migrated_points(include_outside=True)
                     hist_blocks = np.asarray(self._history_blocks(), dtype=int)
-                Xtr, col, btr = hist[0], hist[1][:, i], hist_blocks
+                Xtr, col, btr, pts = hist[0], hist[1][:, i], hist_blocks, hist_pts
             else:
-                Xtr, col, btr = self.X, self.Y[:, i], act_blocks
-            mask = np.isfinite(col)
+                Xtr, col, btr, pts = self.X, self.Y[:, i], act_blocks, act_pts
+            mask = np.isfinite(col) & self._not_excluded_mask(pts, name)
             n_meas = int(mask.sum())
             self._surrogate_n_train[name] = n_meas
             if n_meas == 0:
@@ -1376,7 +1445,9 @@ class MixtureProcessRunner:
         if unknown:
             raise KeyError(f"Свойства {unknown} не найдены в проекте "
                            f"{self.property_names}.")
+        act_pts = self._migrated_points()
         hist: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+        hist_pts: Optional[List[DataPoint]] = None
         hist_blocks: Optional[np.ndarray] = None
         act_blocks = np.asarray(self.point_blocks(), dtype=int)
         rows: List[Dict[str, Any]] = []
@@ -1389,11 +1460,12 @@ class MixtureProcessRunner:
             if scope == SCOPE_HISTORY:
                 if hist is None:
                     hist = self._history_arrays()
+                    hist_pts = self._migrated_points(include_outside=True)
                     hist_blocks = np.asarray(self._history_blocks(), dtype=int)
-                Xtr, col, btr = hist[0], hist[1][:, i], hist_blocks
+                Xtr, col, btr, pts = hist[0], hist[1][:, i], hist_blocks, hist_pts
             else:
-                Xtr, col, btr = self.X, self.Y[:, i], act_blocks
-            mask = np.isfinite(col)
+                Xtr, col, btr, pts = self.X, self.Y[:, i], act_blocks, act_pts
+            mask = np.isfinite(col) & self._not_excluded_mask(pts, name)
             blk_arg = (btr[mask] if btr is not None and len(btr) == len(col)
                        else None)
             sc = gp.cv_scores(
@@ -1443,23 +1515,40 @@ class MixtureProcessRunner:
         """
         out: Dict[str, Dict[str, Any]] = {}
         n_act = 0 if self.Y is None else int(len(self.Y))
+        act_pts = self._migrated_points() if n_act > 0 else []
         hist_Y: Optional[np.ndarray] = None
+        hist_pts: Optional[List[DataPoint]] = None
         for i, name in enumerate(self.property_names):
             scope = self.training_scope(name)
             if scope == SCOPE_HISTORY:
                 if hist_Y is None:
                     hist_Y = self._history_arrays()[1]
+                    hist_pts = self._migrated_points(include_outside=True)
                 col: Optional[np.ndarray] = hist_Y[:, i]
+                pts = hist_pts
                 n_base = int(len(hist_Y))
             else:
                 col = None if self.Y is None else self.Y[:, i]
+                pts = act_pts
                 n_base = n_act
-            n_meas = 0 if col is None else int(np.isfinite(col).sum())
-            out[name] = {"n_train": n_meas, "n_base": n_base,
-                         "n_missing": n_base - n_meas,
-                         "fitted": name in self.surrogates}
+            if col is None or n_base == 0:
+                n_meas, n_miss, n_excl = 0, 0, 0
+            else:
+                fin = np.isfinite(col)
+                not_excl = self._not_excluded_mask(pts, name)
+                n_miss = int((~fin).sum())
+                n_excl = int((fin & (~not_excl)).sum())
+                n_meas = int((fin & not_excl).sum())
+            entry: Dict[str, Any] = {
+                "n_train": n_meas, "n_base": n_base,
+                "n_missing": n_miss,
+                "fitted": name in self.surrogates,
+            }
+            if n_excl > 0:
+                entry["n_excluded"] = n_excl
             if scope != SCOPE_ACTIVE:
-                out[name]["scope"] = scope
+                entry["scope"] = scope
+            out[name] = entry
         return out
 
     # ------------------------------------------------------------------
@@ -1768,7 +1857,9 @@ class MixtureProcessRunner:
 
     def commit_seed(self, X: Any, Y: Any, *,
                     covariates: Optional[Sequence[Any]] = None,
-                    missing_reasons: Optional[Sequence[Any]] = None
+                    missing_reasons: Optional[Sequence[Any]] = None,
+                    notes: Optional[Sequence[Optional[str]]] = None,
+                    material_lots: Optional[Mapping[str, str]] = None
                     ) -> Dict[str, Any]:
         """§17.4: ЗАФИКСИРОВАТЬ измеренные ``Y`` стартового seed-дизайна.
 
@@ -1793,6 +1884,10 @@ class MixtureProcessRunner:
         текст}``; ``None`` у строки без пропусков), иначе отказ: пустая
         ячейка без причины неотличима от забытого ввода. Причина у
         измеренного отклика — тоже отказ (противоречие).
+
+        iter110: ``notes`` — необязательные заметки оператора по строкам (длина
+        ``n``); ``material_lots`` — опциональный снимок лотов на этот батч
+        (по умолчанию снимается текущий ``self.material_lots``).
         """
         newX = np.atleast_2d(np.asarray(X, float))
         Ynew = np.atleast_2d(np.asarray(Y, float))
@@ -1812,6 +1907,7 @@ class MixtureProcessRunner:
                     "n_missing": 0}
         cov_rows = self._covariate_rows(covariates, len(newX))
         reason_rows = self._missing_reason_rows(Ynew, missing_reasons)
+        note_rows = self._note_rows(notes, len(newX))
         # стартовый blocking: оптимальные метки партий; если база уже непуста
         # (повторный seed-коммит) — сдвигаем номера за существующие блоки
         labels = self.seed_block_labels(newX)
@@ -1821,10 +1917,22 @@ class MixtureProcessRunner:
             self.points.append(self._make_point(newX[i], Ynew[i], "seed",
                                                 block=int(labels[i]) + offset,
                                                 covariates=cov_rows[i],
-                                                missing_reasons=reason_rows[i]))
+                                                missing_reasons=reason_rows[i],
+                                                note=note_rows[i],
+                                                material_lots=material_lots))
         self.fit_surrogates()
         return {"added": int(len(newX)), "n_base": len(self.points), "P": P,
                 "n_missing": int(np.sum(~np.isfinite(Ynew)))}
+
+    def _note_rows(self, notes: Optional[Sequence[Optional[str]]],
+                   n: int) -> List[Optional[str]]:
+        """iter110: нормализовать per-point заметки к длине ``n``."""
+        if notes is None:
+            return [None] * n
+        rows = list(notes)
+        if len(rows) != n:
+            raise ValueError(f"notes: строк {len(rows)} ≠ числу точек {n}.")
+        return [None if r is None else str(r).strip() for r in rows]
 
     def _missing_reason_rows(self, Ynew: np.ndarray,
                              missing_reasons: Optional[Sequence[Any]]
@@ -1989,6 +2097,135 @@ class MixtureProcessRunner:
         self.fit_surrogates()
         return {"point_index": idx, "origin": origin, "changed": changed,
                 "n_base": len(self.points), "P": len(self.property_names)}
+
+    # ------------------------------------------------------------------
+    # iter110: ПАСПОРТ ТОЧКИ — заметка, снимок лотов, мягкий флаг выброса
+    # ------------------------------------------------------------------
+    def set_point_note(self, point_index: int,
+                       note: Optional[str]) -> Dict[str, Any]:
+        """iter110: записать или очистить текстовую заметку оператора у точки."""
+        n = len(self.points)
+        idx = int(point_index)
+        if not (0 <= idx < n):
+            raise IndexError(
+                f"point_index={point_index} вне диапазона [0, {n}) общей базы.")
+        pt = self.points[idx]
+        old = pt.origin_tag.get(POINT_NOTE_TAG, "")
+        txt = str(note or "").strip()
+        if txt:
+            pt.origin_tag[POINT_NOTE_TAG] = txt
+        else:
+            pt.origin_tag.pop(POINT_NOTE_TAG, None)
+        return {"point_index": idx, "old": old, "new": txt}
+
+    def set_point_material_lots(self, point_index: int,
+                                lots: Optional[Mapping[str, str]]
+                                ) -> Dict[str, Any]:
+        """iter110: записать/уточнить per-point снимок лотов сырья у точки."""
+        n = len(self.points)
+        idx = int(point_index)
+        if not (0 <= idx < n):
+            raise IndexError(
+                f"point_index={point_index} вне диапазона [0, {n}) общей базы.")
+        known = set(self._full_mix.names if self._full_mix is not None else [])
+        pt = self.points[idx]
+        old = dict(pt.origin_tag.get(MATERIAL_LOTS_TAG, {}) or {})
+        if not lots:
+            pt.origin_tag.pop(MATERIAL_LOTS_TAG, None)
+            return {"point_index": idx, "old": old, "new": {}}
+        clean: Dict[str, str] = {}
+        for nm, val in lots.items():
+            nm = str(nm)
+            if nm not in known:
+                raise KeyError(
+                    f"Компонент '{nm}' не среди mixture-компонентов {sorted(known)}.")
+            vs = str(val or "").strip()
+            if not vs:
+                raise ValueError(f"Пустое обозначение лота у компонента '{nm}'.")
+            clean[nm] = vs
+        pt.origin_tag[MATERIAL_LOTS_TAG] = clean
+        return {"point_index": idx, "old": old, "new": dict(clean)}
+
+    def exclude_response(self, point_index: int, response: str, reason: str,
+                         *, refit: bool = True) -> Dict[str, Any]:
+        """iter110: мягко исключить выброс из обучения БЕЗ потери сырого числа.
+
+        В отличие от :meth:`mark_unmeasured`, сырое измерение в ``point.Y[response]``
+        сохраняется; в ``point.origin_tag["excluded_responses"][response]`` пишется
+        причина. Суррогаты, ``surrogate_cv_report`` и ``measured_desirability``
+        пропускают помеченную ячейку.
+        """
+        n = len(self.points)
+        idx = int(point_index)
+        if not (0 <= idx < n):
+            raise IndexError(
+                f"point_index={point_index} вне диапазона [0, {n}) общей базы.")
+        resp = str(response)
+        if resp not in self.prop_index:
+            raise KeyError(
+                f"Отклик '{resp}' не среди свойств оракула {list(self.property_names)}.")
+        txt = str(reason or "").strip()
+        if not txt:
+            raise ValueError(
+                f"Причина исключения отклика '{resp}' не может быть пустой.")
+        pt = self.points[idx]
+        raw = pt.Y.get(resp, MISSING)
+        if is_missing(raw):
+            raise ValueError(
+                f"Точка #{idx + 1}: отклик '{resp}' уже MISSING — исключать нечего.")
+        stored = dict(pt.origin_tag.get(EXCLUDED_RESPONSES_TAG, {}) or {})
+        stored[resp] = txt
+        pt.origin_tag[EXCLUDED_RESPONSES_TAG] = stored
+        if refit and self.points:
+            self.fit_surrogates()
+        return {"point_index": idx, "response": resp,
+                "raw_value": float(raw), "reason": txt, "excluded": True}
+
+    def include_response(self, point_index: int, response: str,
+                         *, refit: bool = True) -> Dict[str, Any]:
+        """iter110: снять мягкий флаг исключения и вернуть ячейку в обучение."""
+        n = len(self.points)
+        idx = int(point_index)
+        if not (0 <= idx < n):
+            raise IndexError(
+                f"point_index={point_index} вне диапазона [0, {n}) общей базы.")
+        resp = str(response)
+        if resp not in self.prop_index:
+            raise KeyError(
+                f"Отклик '{resp}' не среди свойств оракула {list(self.property_names)}.")
+        pt = self.points[idx]
+        stored = dict(pt.origin_tag.get(EXCLUDED_RESPONSES_TAG, {}) or {})
+        prev_reason = stored.pop(resp, None)
+        if stored:
+            pt.origin_tag[EXCLUDED_RESPONSES_TAG] = stored
+        else:
+            pt.origin_tag.pop(EXCLUDED_RESPONSES_TAG, None)
+        if refit and self.points and prev_reason is not None:
+            self.fit_surrogates()
+        raw = pt.Y.get(resp, MISSING)
+        return {"point_index": idx, "response": resp,
+                "raw_value": (None if is_missing(raw) else float(raw)),
+                "was_excluded": prev_reason is not None,
+                "prev_reason": prev_reason}
+
+    def excluded_responses_report(self) -> List[Dict[str, Any]]:
+        """iter110: сводка всех мягко исключённых ячеек базы (read-only)."""
+        rows: List[Dict[str, Any]] = []
+        for idx, pt in enumerate(self.points):
+            excl = pt.origin_tag.get(EXCLUDED_RESPONSES_TAG) or {}
+            if not excl:
+                continue
+            origin = pt.origin_tag.get("origin", "seed")
+            for resp, reason in excl.items():
+                raw = pt.Y.get(resp, MISSING)
+                rows.append({
+                    "point_index": idx,
+                    "origin": origin,
+                    "response": str(resp),
+                    "raw_value": (None if is_missing(raw) else float(raw)),
+                    "reason": str(reason),
+                })
+        return rows
 
 
     # ------------------------------------------------------------------
@@ -3022,7 +3259,10 @@ class MixtureProcessRunner:
     def add_branch(self, name: str, goal: Mapping[str, DesirabilitySpec],
                    budget: int = 10, satisfy_at: float = 0.9,
                    branch_id: Optional[str] = None,
-                   sampling_groups: Optional[Sequence[Sequence[str]]] = None
+                   sampling_groups: Optional[Sequence[Sequence[str]]] = None, *,
+                   description: str = "",
+                   tags: Optional[Sequence[str]] = None,
+                   region_bounds: Optional[Mapping[str, Tuple[float, float]]] = None
                    ) -> Branch:
         unknown = set(goal) - set(self.property_names)
         if unknown:
@@ -3031,14 +3271,242 @@ class MixtureProcessRunner:
         bid = branch_id or f"b{len(self.branches) + 1}"
         if bid in self.branches:
             raise ValueError(f"Ветка '{bid}' уже существует.")
-        # iter31: группы — часть намерения ветки; None → наследовать проектные
         groups = (self._validate_sampling_groups(list(sampling_groups))
                   if sampling_groups is not None else None)
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
         br = Branch(id=bid, name=name, goal=dict(goal),
                     budget=int(budget), satisfy_at=float(satisfy_at),
-                    sampling_groups=groups)
+                    sampling_groups=groups,
+                    description=str(description or "").strip(),
+                    tags=clean_tags)
         self.branches[bid] = br
+        if region_bounds is not None:
+            try:
+                self.set_branch_region(bid, region_bounds)
+            except Exception:
+                self.branches.pop(bid, None)
+                raise
         return br
+
+    def update_branch_meta(self, branch_id: str, *,
+                           name: Optional[str] = None,
+                           description: Optional[str] = None,
+                           tags: Optional[Sequence[str]] = None) -> Branch:
+        """iter110: обновить карточку продукта ветки (имя, описание, теги)."""
+        if branch_id not in self.branches:
+            raise KeyError(f"Нет ветки '{branch_id}'.")
+        br = self.branches[branch_id]
+        if name is not None:
+            nm = str(name).strip()
+            if not nm:
+                raise ValueError("Имя ветки не может быть пустым.")
+            br.name = nm
+        if description is not None:
+            br.description = str(description).strip()
+        if tags is not None:
+            br.tags = [str(t).strip() for t in tags if str(t).strip()]
+        return br
+
+    # ------------------------------------------------------------------
+    # iter110: per-branch субобласть в ФИЗИЧЕСКИХ единицах (многопродуктовость)
+    # ------------------------------------------------------------------
+    def _validate_branch_region(self,
+                                bounds: Mapping[str, Tuple[float, float]]
+                                ) -> Dict[str, Tuple[float, float]]:
+        """Проверить и нормализовать ``region_bounds`` ветки в физике."""
+        mix_full = set(self._full_mix.names if self._full_mix is not None else [])
+        proc_full = set(self._full_proc.names if self._full_proc is not None else [])
+        known = mix_full | proc_full
+        out: Dict[str, Tuple[float, float]] = {}
+        for var, pair in bounds.items():
+            v = str(var)
+            if v not in known:
+                raise KeyError(
+                    f"Переменная '{v}' в region_bounds не найдена в схеме "
+                    f"(mixture={sorted(mix_full)}, process={sorted(proc_full)}).")
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(
+                    f"region_bounds['{v}']: ожидалась пара (lo, hi), дано {pair!r}.")
+            lo, hi = float(pair[0]), float(pair[1])
+            if not (np.isfinite(lo) and np.isfinite(hi)):
+                raise ValueError(
+                    f"region_bounds['{v}']: границы должны быть конечными числами.")
+            if lo > hi + 1e-12:
+                raise ValueError(
+                    f"region_bounds['{v}']: нижняя граница {lo} > верхней {hi}.")
+            if v in mix_full and (lo < -1e-12 or hi > 1.0 + 1e-12):
+                raise ValueError(
+                    f"region_bounds['{v}']: mixture-доли должны быть в [0, 1], "
+                    f"дано ({lo}, {hi}).")
+            out[v] = (lo, hi)
+        self._build_branch_region_schema(out)
+        return out
+
+    def _build_branch_region_schema(
+        self, bounds: Optional[Mapping[str, Tuple[float, float]]]
+    ) -> ProjectSchema:
+        """Пересечение ``self.current_schema`` с ``bounds`` ветки (в физике)."""
+        if not bounds:
+            return self.current_schema
+        sch = self.current_schema
+        new_blocks: List[VariableBlock] = []
+        for blk in sch.blocks:
+            lo = list(blk.lower)
+            hi = list(blk.upper)
+            changed = False
+            for j, nm in enumerate(blk.names):
+                if nm in bounds:
+                    blo, bhi = bounds[nm]
+                    nlo = max(lo[j], float(blo))
+                    nhi = min(hi[j], float(bhi))
+                    if nlo > nhi + 1e-9:
+                        raise ValueError(
+                            f"Субобласть ветки по '{nm}' [{blo}, {bhi}] не "
+                            f"пересекается с областью проекта [{lo[j]}, {hi[j]}].")
+                    lo[j], hi[j] = nlo, max(nlo, nhi)
+                    changed = True
+            if changed:
+                new_blocks.append(VariableBlock(
+                    kind=blk.kind, names=blk.names,
+                    lower=tuple(lo), upper=tuple(hi)))
+            else:
+                new_blocks.append(blk)
+        return sch.with_changes(blocks=tuple(new_blocks))
+
+    def set_branch_region(self, branch_id: str,
+                          bounds: Optional[Mapping[str, Tuple[float, float]]]
+                          ) -> Optional[Dict[str, Tuple[float, float]]]:
+        """iter110: задать/снять субобласть ветки в ФИЗИЧЕСКИХ единицах."""
+        if branch_id not in self.branches:
+            raise KeyError(f"Нет ветки '{branch_id}'.")
+        br = self.branches[branch_id]
+        if not bounds:
+            br.region_bounds = None
+            return None
+        clean = self._validate_branch_region(bounds)
+        br.region_bounds = clean
+        return dict(clean)
+
+    def branch_region_schema(self, branch_id: str) -> ProjectSchema:
+        """iter110: эффективная схема (пересечение области проекта и субобласти ветки)."""
+        if branch_id not in self.branches:
+            raise KeyError(f"Нет ветки '{branch_id}'.")
+        return self._build_branch_region_schema(
+            self.branches[branch_id].region_bounds)
+
+    def _branch_process_code_bounds(self, branch_id: str
+                                    ) -> Tuple[List[float], List[float]]:
+        """Границы process-осей ветки в КОДЕ ``self.current_schema`` (0..1)."""
+        if self.d == 0:
+            return [], []
+        br = self.branches[branch_id]
+        if not br.region_bounds:
+            return [0.0] * self.d, [1.0] * self.d
+        pb_proj = self.current_schema.process_block()
+        pb_br = self.branch_region_schema(branch_id).process_block()
+        lo_code = np.clip(pb_proj.to_code(pb_br.lower), 0.0, 1.0)
+        hi_code = np.clip(pb_proj.to_code(pb_br.upper), 0.0, 1.0)
+        hi_code = np.maximum(lo_code, hi_code)
+        return [float(v) for v in lo_code], [float(v) for v in hi_code]
+
+    def _branch_candidates(self, branch_id: str, n: int, seed: int) -> np.ndarray:
+        """iter110: кандидаты в координатах ``current_schema``, уважающие ``branch.region_bounds``."""
+        br = self.branches[branch_id]
+        if not br.region_bounds:
+            return self._phase_candidates(n, seed, groups=br.sampling_groups)
+
+        br_schema = self.branch_region_schema(branch_id)
+        rng = np.random.default_rng(int(seed))
+        n = int(n)
+        mb = br_schema.mixture_block()
+        lo = np.asarray(mb.lower, float)
+        hi = np.asarray(mb.upper, float)
+
+        mix: Optional[np.ndarray] = None
+        if self.phr_spec is not None and list(self.phr_spec.component_names) == list(mb.names):
+            kept: List[np.ndarray] = []
+            for _ in range(6):
+                draw_n = max(n * 4, 2000)
+                cand_m = np.atleast_2d(self.phr_spec.sample_candidates(
+                    draw_n, seed=int(rng.integers(0, 2**31 - 1))))
+                ok = np.all((cand_m >= lo - 1e-9) & (cand_m <= hi + 1e-9), axis=1)
+                if np.any(ok):
+                    kept.append(cand_m[ok])
+                    if sum(len(k) for k in kept) >= n:
+                        break
+            if kept:
+                mix = np.vstack(kept)[:n]
+        if mix is None:
+            locked = (hi - lo) < 1e-12
+            free = ~locked
+            held = lo.copy()
+            remainder = 1.0 - float(held[locked].sum())
+            mix = np.tile(held, (n, 1))
+            if free.any():
+                if remainder < 1e-12:
+                    if np.any(lo[free] > 1e-12):
+                        raise ValueError(
+                            "Запертые компоненты субобласти ветки съедают всю смесь, "
+                            "но у свободных lower > 0.")
+                    mix[:, free] = 0.0
+                else:
+                    sub = SimplexRegion(
+                        lower=lo[free] / remainder,
+                        upper=np.clip(hi[free] / remainder, 0.0, 1.0))
+                    eff = (self.sampling_groups if br.sampling_groups is None
+                           else br.sampling_groups)
+                    idx_groups = self._groups_free_indices(eff, free)
+                    w = sub.random_points(
+                        n, seed=int(rng.integers(0, 2**31 - 1)),
+                        groups=idx_groups or None)
+                    mix[:, free] = w * remainder
+
+        if self.d == 0:
+            return mix
+
+        plo_c, phi_c = self._branch_process_code_bounds(branch_id)
+        plo_a = np.asarray(plo_c, float)
+        phi_a = np.asarray(phi_c, float)
+        from scipy.stats import qmc
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            sampler = qmc.Sobol(d=self.d, scramble=True,
+                                seed=int(rng.integers(0, 2**31 - 1)))
+            U = sampler.random(len(mix))
+        Z = plo_a + U * (phi_a - plo_a)
+        lv = self._levels_code_current()
+        if lv:
+            lv_br = {
+                j: [v for v in vals if plo_a[j] - 1e-9 <= v <= phi_a[j] + 1e-9]
+                for j, vals in lv.items()
+            }
+            lv_br = {j: vals for j, vals in lv_br.items() if vals}
+            if lv_br:
+                Z = snap_matrix_to_levels(Z, lv_br)
+        if self._links_current():
+            Z = np.clip(self._snap_links_code(Z), plo_a, phi_a)
+        return np.hstack([mix, Z])
+
+    def branch_x_best_real(self, branch_id: str) -> Optional[Dict[str, float]]:
+        """iter110: лучший измеренный рецепт ветки в ФИЗИЧЕСКИХ единицах."""
+        if branch_id not in self.branches:
+            raise KeyError(f"Нет ветки '{branch_id}'.")
+        br = self.branches[branch_id]
+        if br.x_best_real is not None:
+            return dict(br.x_best_real)
+        if br.x_best is None:
+            return None
+        xb = np.asarray(br.x_best, float).ravel()
+        out: Dict[str, float] = {}
+        if self._full_mix is not None:
+            for j, nm in enumerate(self._full_mix.names):
+                if j < xb.size:
+                    out[str(nm)] = float(xb[j])
+        if self._full_proc is not None and xb.size >= self.q_full + self.d_full:
+            real_p = self._full_proc.from_code(xb[self.q_full:self.q_full + self.d_full])
+            for j, nm in enumerate(self._full_proc.names):
+                out[str(nm)] = float(real_p[j])
+        return out
 
     def set_branch_cost(self, branch_id: str, composition_price_fn,
                         cost_spec: DesirabilitySpec, *,
@@ -3379,7 +3847,22 @@ class MixtureProcessRunner:
         """
         proc = (self.baseline[self.q_full:self.q_full + self.d].copy()
                 if self.d > 0 else np.empty(0))
-        xb = self.branches[branch_id].x_best
+        br = self.branches[branch_id]
+        # iter110: если есть x_best_real в физике — читаем прямо из него
+        # (не дрейфует при move_region / смене границ схемы).
+        if br.x_best_real is not None:
+            mix_names = list(self.current_schema.mixture_names)
+            if all(nm in br.x_best_real for nm in mix_names):
+                mix = np.asarray([float(br.x_best_real[nm]) for nm in mix_names], float)
+                if abs(float(mix.sum()) - 1.0) < 1e-6:
+                    if self.d > 0:
+                        proc_names = list(self.current_schema.process_names)
+                        if all(nm in br.x_best_real for nm in proc_names):
+                            p_real = np.asarray(
+                                [float(br.x_best_real[nm]) for nm in proc_names], float)
+                            proc = self._proc_real_to_code(p_real)
+                    return np.concatenate([mix, proc]) if self.d > 0 else mix
+        xb = br.x_best
         if xb is not None:
             xb = np.asarray(xb, float).ravel()
             mix = xb[:self.q]
@@ -3460,7 +3943,7 @@ class MixtureProcessRunner:
         d_price_cur = float(np.asarray(desirability_value(price_cur, cost_spec),
                                        float).ravel()[0])
 
-        cand = self._phase_candidates(int(n_candidates), s, groups=br_groups)
+        cand = self._branch_candidates(branch_id, int(n_candidates), s)
         pc_c = np.asarray(price_fn(cand), float).ravel()
         pred = self.surrogates[rho].predict(cand)
         rho_mean = np.asarray(pred.mean, float).ravel()
@@ -3566,8 +4049,7 @@ class MixtureProcessRunner:
         s = (self.seed + 1000 + br.spent) if seed is None else int(seed)
         newX_list: List[np.ndarray] = []
         if n_acq > 0:
-            cands = self._phase_candidates(n_candidates, s,
-                                           groups=br.sampling_groups)
+            cands = self._branch_candidates(branch_id, n_candidates, s)
             feas = self._branch_feasibility(branch_id)
             if eff_acq == "qmc_ei":
                 acqX, _ = propose_batch_qmc_ei(
@@ -3596,7 +4078,9 @@ class MixtureProcessRunner:
 
     def commit_measured(self, branch_id: str, X: Any, Y: Any, *,
                         covariates: Optional[Sequence[Any]] = None,
-                        missing_reasons: Optional[Sequence[Any]] = None
+                        missing_reasons: Optional[Sequence[Any]] = None,
+                        notes: Optional[Sequence[Optional[str]]] = None,
+                        material_lots: Optional[Mapping[str, str]] = None
                         ) -> Dict[str, Any]:
         """§17.2: ЗАФИКСИРОВАТЬ измеренные отклики ``Y`` предложенных точек.
 
@@ -3640,13 +4124,17 @@ class MixtureProcessRunner:
 
         cov_rows = self._covariate_rows(covariates, len(newX))
         reason_rows = self._missing_reason_rows(Ynew, missing_reasons)
+        note_rows = self._note_rows(notes, len(newX))
         # blocking добора: commit-раунд — НОВАЯ партия → ОДИН новый блок
         blk = self._next_block()
+        start_idx = len(self.points)
         for i in range(len(newX)):
             self.points.append(
                 self._make_point(newX[i], Ynew[i], f"branch:{branch_id}",
                                  block=blk, covariates=cov_rows[i],
-                                 missing_reasons=reason_rows[i]))
+                                 missing_reasons=reason_rows[i],
+                                 note=note_rows[i],
+                                 material_lots=material_lots))
         br.spent += len(newX)
 
         # измеренный d_best (§3): цена за изделие — по ИЗМЕРЕННОЙ ρ (в Ynew),
@@ -3666,10 +4154,16 @@ class MixtureProcessRunner:
         if float(d_meas[bi]) > br.d_best:
             br.d_best = float(d_meas[bi])
             br.x_best = self._to_full(newX[bi]).tolist()
+            br.x_best_real = self._coords_cur_to_real_dict(newX[bi])
+            br.best_point_index = int(start_idx + bi)
         br.refresh_status()
-        br.history.append({"round": len(br.history) + 1, "added": int(len(newX)),
-                           "d_round": float(np.max(d_meas)), "d_best": br.d_best,
-                           "spent": br.spent, "status": br.status})
+        br.history.append({
+            "round": len(br.history) + 1, "added": int(len(newX)),
+            "d_round": float(np.max(d_meas)), "d_best": br.d_best,
+            "spent": br.spent, "status": br.status,
+            "best_point_index": br.best_point_index,
+            "goal_snapshot": br.goal_snapshot(),
+        })
 
         self.fit_surrogates()
         return {"branch": branch_id, "added": int(len(newX)),
@@ -3755,7 +4249,13 @@ class MixtureProcessRunner:
         if chance_constraints is None:
             chance_constraints = self._branch_chance.get(branch_id) or None
         br = self.branches[branch_id]
-        region = self._mixture_region()
+        br_schema = self.branch_region_schema(branch_id)
+        region = self._mixture_region(br_schema)
+        has_mix_subregion = bool(
+            br.region_bounds
+            and any(v in set(self.current_schema.mixture_names)
+                    for v in br.region_bounds)
+        )
 
         predictors = {name: (lambda X, gp=self.surrogates[name]: gp.predict(X).mean)
                       for name in br.goal}
@@ -3778,9 +4278,9 @@ class MixtureProcessRunner:
                 for name in chance_constraints}
         # iter38 (B1): активная phr-спека → argmax уважает phr-геометрию
         # (cap-потолки/трапеции, share, ratio) по построению — и в глобальном
-        # пуле, и в refine. Та же политика совпадения состава, что в
-        # _phase_candidates: несовпадение — warning + прежний путь.
-        if self.phr_spec is not None:
+        # пуле, и в refine. При mixture-субобласти ветки (iter110) — идём по
+        # суженному region, чтобы не нарушать per-branch границы.
+        if self.phr_spec is not None and not has_mix_subregion:
             names = list(self.current_schema.mixture_names)
             if list(self.phr_spec.component_names) == names:
                 kw["phr_spec"] = self.phr_spec
@@ -3791,17 +4291,20 @@ class MixtureProcessRunner:
                     " — optimize_xbest использует стандартный путь (бокс).",
                     UserWarning, stacklevel=2)
         if self.d > 0:
-            kw.update(process_lower=[0.0] * self.d,
-                      process_upper=[1.0] * self.d)
-            # P2.1: argmax ищет ТОЛЬКО среди достижимых режимов. Без этого
-            # оптимизатор возвращал бы рецепт при 673 об/мин, лаборатория
-            # ставила бы 900, и «оптимум» оказывался бы недостижимой точкой.
+            plo_c, phi_c = self._branch_process_code_bounds(branch_id)
+            kw.update(process_lower=plo_c, process_upper=phi_c)
+            # P2.1: argmax ищет ТОЛЬКО среди достижимых режимов.
             lv = self._levels_code_current()
             if lv:
-                kw["process_levels"] = lv
+                if br.region_bounds:
+                    lv = {
+                        j: [v for v in vals if plo_c[j] - 1e-9 <= v <= phi_c[j] + 1e-9]
+                        for j, vals in lv.items()
+                    }
+                    lv = {j: vals for j, vals in lv.items() if vals}
+                if lv:
+                    kw["process_levels"] = lv
             # P3.3: argmax ищет ТОЛЬКО среди реализуемых пар связанных осей.
-            # Без проекции оптимизатор мог бы вернуть перепад, который
-            # нагреватель физически не держит — «оптимум» был бы недостижим.
             if self._links_current():
                 kw["process_project"] = self._snap_links_code
         # §15.6 §3: argmax по desirability+цена (цена = price_состав·ρ̂ из суррогата)

@@ -80,6 +80,7 @@ from ..design.levels import (levels_to_code, normalize_levels,
 from ..design.linked_axes import (ProcessLink, normalize_links,
                                   snap_pair_to_band)
 from ..design.branches import (Branch, branch_scores, propose_by_score,
+                               propose_batch_qmc_ei,
                                allocate_budget, gate_feasibility,
                                ROLE_OPTIMIZED, ROLE_PRICE_INPUT, ROLE_REFERENCE,
                                ROLE_PRIORITY)
@@ -3520,21 +3521,34 @@ class MixtureProcessRunner:
     # синтетического/автопрогона (оракул меряет сам).
     # ------------------------------------------------------------------
     def propose_points(self, branch_id: str, n_points: int = 2,
-                       explore_frac: float = 0.3, n_candidates: int = 600,
-                       seed: Optional[int] = None) -> np.ndarray:
-        """§17.2: ПРЕДЛОЖИТЬ точки ветки БЕЗ измерения (read-only, база не меняется).
+                       explore_frac: Optional[float] = None,
+                       n_candidates: int = 600,
+                       seed: Optional[int] = None, *,
+                       acquisition: str = "auto") -> np.ndarray:
+        """§17.2 + iter109: ПРЕДЛОЖИТЬ точки ветки БЕЗ измерения (read-only).
 
-        Возвращает матрицу кандидатов ``newX`` (координаты ТЕКУЩЕЙ схемы, длина
-        ``dim`` на строку); НИЧЕГО не измеряет и НЕ пишет в общую базу — первая
-        половина ручного цикла «предложить → зафиксировать Y» (A0.6: мерим только
-        по команде пользователя). Бюджет ``n_points`` делится как в
-        :meth:`run_branch_round`: последняя точка — M8-argmax exploit, остальные —
-        acquisition (explore/exploit blend). Детерминированно по ``seed`` (по
-        умолчанию ``self.seed+1000+spent`` — совпадает с авто-раундом). Нет
-        бюджета ⇒ пустой массив ``(0, dim)``.
+        ``acquisition``:
+          * ``"auto"`` *(дефолт)* — ``"qmc_ei"`` (Constrained qMC-EI + Kriging
+            Believer) когда ``explore_frac`` не задан явно (``None``) или
+            равен базовому; если вызывающий явно передал ``explore_frac``
+            (например, для классического blend-режима или тестов iter100),
+            выбирает ``"blend"``;
+          * ``"qmc_ei"`` — принудительно Constrained qMC-EI по
+            ``Desirability.overall`` с Kriging Believer в ARD-метрике ядра GP,
+            учётом ``branch_chance`` и ``feasibility``;
+          * ``"blend"`` — линейная смесь ``(1-e)·d̂ + e·σ̄_n`` с ``min_dist=0.02``.
+        Последняя точка раунда — M8-argmax exploit (:meth:`optimize_xbest`).
         """
         if branch_id not in self.branches:
             raise KeyError(f"Нет ветки '{branch_id}'.")
+        if acquisition not in ("auto", "qmc_ei", "blend"):
+            raise ValueError(
+                "acquisition должен быть 'auto' | 'qmc_ei' | 'blend', "
+                f"дано '{acquisition}'.")
+        eff_acq = ("qmc_ei" if (acquisition == "qmc_ei"
+                                or (acquisition == "auto" and explore_frac is None))
+                   else "blend")
+        eff_explore = 0.3 if explore_frac is None else float(explore_frac)
         if not self.surrogates:
             self.fit_surrogates()
         br = self.branches[branch_id]
@@ -3552,22 +3566,31 @@ class MixtureProcessRunner:
         s = (self.seed + 1000 + br.spent) if seed is None else int(seed)
         newX_list: List[np.ndarray] = []
         if n_acq > 0:
-            # iter31: пул кандидатов ветки уважает её группы (None → проектные)
             cands = self._phase_candidates(n_candidates, s,
                                            groups=br.sampling_groups)
-            acq, d_pred, sigma = branch_scores(
-                self.surrogates, br.goal, cands, explore_frac=explore_frac,
-                cost_fn=cost_fn, cost_name=(cost_name or "cost"),
-                cost_spec=cost_spec,
-                feasibility=self._branch_feasibility(branch_id))
-            acqX = propose_by_score(cands, acq, n_acq, min_dist=0.02)
+            feas = self._branch_feasibility(branch_id)
+            if eff_acq == "qmc_ei":
+                acqX, _ = propose_batch_qmc_ei(
+                    self.surrogates, br.goal, cands, n_acq,
+                    d_best=float(br.d_best),
+                    cost_fn=cost_fn, cost_name=(cost_name or "cost"),
+                    cost_spec=cost_spec,
+                    chance_constraints=(self._branch_chance.get(branch_id) or None),
+                    feasibility=feas,
+                    n_mc=128, seed=s + 77,
+                )
+            else:
+                acq, d_pred, sigma = branch_scores(
+                    self.surrogates, br.goal, cands, explore_frac=eff_explore,
+                    cost_fn=cost_fn, cost_name=(cost_name or "cost"),
+                    cost_spec=cost_spec,
+                    feasibility=feas)
+                acqX = propose_by_score(cands, acq, n_acq, min_dist=0.02)
             newX_list.append(np.atleast_2d(acqX))
         if n_exploit > 0:
-            # in-round argmax держим лёгким (вызывается каждый раунд): глубокий
-            # мультистарт не нужен — exploit-точка всё равно перемеривается.
+            # in-round argmax: адаптивный (1+λ)-ES в z/pseudo (iter109)
             res = self.optimize_xbest(branch_id, n_candidates=400,
                                       refine_iters=80, n_starts=3)
-            # рецепт argmax в координатах ТЕКУЩЕЙ схемы (q + d)
             newX_list.append(res.x[:self.dim].reshape(1, -1))
         return np.vstack(newX_list)
 

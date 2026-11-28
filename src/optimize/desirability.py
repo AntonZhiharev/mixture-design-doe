@@ -591,13 +591,22 @@ def optimize_desirability(region: SimplexRegion,
     history = [{"stage": "global", "n": n_eval, "d_overall": d_global_best,
                 "n_starts": len(start_indices)}]
 
-    # ---- local stage: feasibility-preserving random refinement -------
-    # Рабочий вектор (дефолт): [mixture pseudocomponents (q), СВОБОДНЫЕ
-    # process-коды]. При d==0 размер шага == q ⇒ поток ГСЧ совпадает с
-    # прежним (golden цел). phr-путь: mixture-часть возмущается в z
-    # (dim_z осей) с clip_z + decode — допустимость по построению.
+    # ---- local stage: adaptive vectorized (1+λ)-ES refinement (iter109) ---
+    # В высокой размерности (dim=15..25) одиночный random-walk с фиксированным
+    # шагом почти не попадает в направление роста и тратит 1 вызов GP.predict
+    # на 1 точку. Батчевый (1+λ)-ES оценивает λ кандидатов ЗА ОДИН векторный
+    # вызов GP.predict, адаптирует радиус шага (1/5 success rule) и совмещает
+    # полные шаги с разреженными координатными шагами (sparse subset — ключевой
+    # приём для 20D). При refine_iters == 0 локальный этап отключён.
     mix_dim = q if phr_spec is None else int(phr_spec.dim_z)
     step_dim = mix_dim + len(free_proc)
+    n_iters = int(refine_iters)
+    if n_iters > 0:
+        lam = 16 if step_dim >= 6 else 8
+        n_gens = max(1, int(np.ceil(n_iters / lam)) * 3)
+    else:
+        lam, n_gens = 0, 0
+
     for s_no, gi in enumerate(start_indices):
         x_cur = candidates[gi].copy()
         d_cur = float(d_all[gi])
@@ -607,54 +616,75 @@ def optimize_desirability(region: SimplexRegion,
             zmix_cur = Zmix[gi].copy()           # work in z (phr-геометрия)
         z_cur = x_cur[q:].copy() if d else np.empty(0)
         improved = False
-        for it in range(int(refine_iters)):
-            step = rng.normal(0.0, refine_scale, size=step_dim)
-            if phr_spec is None:
-                w_try = np.clip(w_cur + step[:q], 0.0, None)
-                s = w_try.sum()
-                if s <= 0:
-                    continue
-                w_try = w_try / s
-                x_mix_try = region.from_pseudo(w_try)
-                if not region.is_feasible(x_mix_try):
-                    x_mix_try = region.clip(x_mix_try)
-                    if not region.is_feasible(x_mix_try):
+        sigma = float(max(refine_scale, 0.08))
+        for _ in range(n_gens):
+            steps = rng.normal(0.0, sigma, size=(lam, step_dim))
+            # Половина батча — разреженные шаги по подмножеству осей (в 10..25D
+            # позволяет двигаться вдоль узких хребтов без разрушения остальных осей)
+            half = lam // 2
+            if step_dim >= 4 and half > 0:
+                p_keep = min(0.4, 3.0 / step_dim)
+                mask = rng.random((lam - half, step_dim)) < p_keep
+                forced = rng.integers(0, step_dim, size=lam - half)
+                mask[np.arange(lam - half), forced] = True
+                steps[half:] *= mask
+
+            X_try_list = []
+            zmix_try_list = []
+            for m_i in range(lam):
+                step = steps[m_i]
+                if phr_spec is None:
+                    w_try = np.clip(w_cur + step[:q], 0.0, None)
+                    s_sum = w_try.sum()
+                    if s_sum <= 0:
                         continue
-            else:
-                # step ~ N(0, refine_scale) в НОРМИРОВАННЫХ осях → в единицы z
-                zmix_try = phr_spec.clip_z(zmix_cur + step[:mix_dim] * z_width)
-                x_mix_try = phr_spec.to_fractions(phr_spec.decode(zmix_try))
-            if d:
-                z_try = z_cur.copy()
-                for k, j in enumerate(free_proc):
-                    # сначала clip к боксу, затем снап к сетке уровней: шаг по
-                    # дискретной оси либо остаётся на месте, либо перепрыгивает
-                    # на соседний ДОСТИЖИМЫЙ режим
-                    z_try[j] = float(_snap_axis(j, np.asarray(
-                        np.clip(z_cur[j] + step[mix_dim + k], plo[j], phi[j]),
-                        float)))
-                # P3.3: refine-проба тоже проецируется на полосы связок —
-                # иначе локальный шаг вывел бы x* из реализуемой области.
-                if process_project is not None:
-                    z_try = np.asarray(
-                        process_project(z_try.reshape(1, -1)), float).ravel()
-                x_try = np.concatenate([x_mix_try, z_try])
-            else:
-                x_try = x_mix_try
-            p_try = evaluate_props(x_try.reshape(1, -1))
-            d_try = float(desir.overall(p_try)[0])
+                    w_try = w_try / s_sum
+                    x_mix_try = region.from_pseudo(w_try)
+                    if not region.is_feasible(x_mix_try):
+                        x_mix_try = region.clip(x_mix_try)
+                        if not region.is_feasible(x_mix_try):
+                            continue
+                    zmix_t = None
+                else:
+                    zmix_t = phr_spec.clip_z(zmix_cur + step[:mix_dim] * z_width)
+                    x_mix_try = phr_spec.to_fractions(phr_spec.decode(zmix_t))
+                if d:
+                    z_try = z_cur.copy()
+                    for k, j in enumerate(free_proc):
+                        z_try[j] = float(_snap_axis(j, np.asarray(
+                            np.clip(z_cur[j] + step[mix_dim + k], plo[j], phi[j]),
+                            float)))
+                    if process_project is not None:
+                        z_try = np.asarray(
+                            process_project(z_try.reshape(1, -1)), float).ravel()
+                    x_try = np.concatenate([x_mix_try, z_try])
+                else:
+                    x_try = x_mix_try
+                X_try_list.append(x_try)
+                zmix_try_list.append(zmix_t)
+
+            if not X_try_list:
+                sigma = max(sigma * 0.78, 0.004)
+                continue
+            X_batch = np.vstack(X_try_list)
+            p_batch = evaluate_props(X_batch)
+            d_batch = np.asarray(desir.overall(p_batch), float).ravel()
             if cc:
-                d_try *= float(chance_factor(
-                    chance_probs(x_try.reshape(1, -1), p_try))[0])
-            n_eval += 1
-            if d_try > d_cur:
-                d_cur, x_cur = d_try, x_try.copy()
+                d_batch = d_batch * chance_factor(chance_probs(X_batch, p_batch))
+            n_eval += len(X_batch)
+            bi = int(np.argmax(d_batch))
+            if float(d_batch[bi]) > d_cur:
+                d_cur = float(d_batch[bi])
+                x_cur = X_batch[bi].copy()
                 if phr_spec is None:
                     w_cur = region.to_pseudo(x_cur[:q])
                 else:
-                    zmix_cur = zmix_try.copy()
+                    zmix_cur = zmix_try_list[bi].copy()
                 z_cur = x_cur[q:].copy() if d else np.empty(0)
                 improved = True
+                sigma = min(sigma * 1.25, 0.5)
+            else:
+                sigma = max(sigma * 0.78, 0.004)
         history.append({"stage": "start", "start": s_no, "from_global": gi,
                         "d_overall": d_cur, "improved": improved})
         if d_cur > d_best:

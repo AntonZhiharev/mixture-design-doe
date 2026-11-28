@@ -20,7 +20,7 @@ A new point is then MEASURED ON ALL P PROPERTIES and folded into the base.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
-from typing import Dict, List, Mapping, Optional, Sequence
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -338,6 +338,149 @@ def allocate_budget(branches: Mapping[str, Branch],
         alloc[bid] += 1
         left -= 1
     return {bid: n for bid, n in alloc.items() if n > 0}
+
+
+def _kernel_corr_to_point(surrogates: Mapping[str, "object"],
+                          goal_names: Sequence[str],
+                          candidates: np.ndarray,
+                          x_pick: np.ndarray) -> np.ndarray:
+    """Средняя корреляция ядра (0..1) кандидатов с выбранной точкой ``x_pick``."""
+    n = candidates.shape[0]
+    if n == 0:
+        return np.zeros(0, float)
+    xp = np.atleast_2d(np.asarray(x_pick, float))
+    corr_sum = np.zeros(n, float)
+    count = 0
+    for nm in goal_names:
+        sur = surrogates.get(nm)
+        gp = getattr(sur, "gp_", None)
+        if gp is None or not hasattr(gp, "kernel_"):
+            continue
+        tf = getattr(sur, "_transform_X_for_kernel", None)
+        Xc_k = tf(candidates) if callable(tf) else candidates
+        Xp_k = tf(xp) if callable(tf) else xp
+        sig_k = getattr(gp.kernel_, "k1", gp.kernel_)
+        k_cx = np.asarray(sig_k(Xc_k, Xp_k), float).ravel()
+        k_xx = float(np.asarray(sig_k(Xp_k, Xp_k), float).ravel()[0])
+        if k_xx > 1e-12:
+            corr_sum += np.clip(k_cx / k_xx, 0.0, 1.0)
+            count += 1
+    if count > 0:
+        return corr_sum / count
+    lo = candidates.min(axis=0)
+    sp = candidates.max(axis=0) - lo
+    sp = np.where(sp > 1e-12, sp, 1.0)
+    diff = (candidates - xp) / sp
+    d2 = np.sum(diff * diff, axis=1) / max(candidates.shape[1], 1)
+    return np.exp(-2.0 * d2)
+
+
+def propose_batch_qmc_ei(
+    surrogates: Mapping[str, "object"],
+    goal: Mapping[str, DesirabilitySpec],
+    candidates: np.ndarray,
+    n_points: int,
+    d_best: float = 0.0, *,
+    cost_fn=None, cost_name: str = "cost",
+    cost_spec: Optional[DesirabilitySpec] = None,
+    chance_constraints: Optional[Mapping[str, "object"]] = None,
+    feasibility=None,
+    n_mc: int = 128,
+    seed: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """iter109: Batch Constrained qMC-EI с Kriging Believer в метрике ядра GP.
+
+    Настоящий Монте-Карло EI по ``Desirability.overall`` с учётом
+    ``chance_constraints`` и ``feasibility``; батч строится через гашение
+    дисперсии ``σ ← σ · sqrt(1 − ρ_k²)`` в ARD-метрике ядра GP.
+    """
+    candidates = np.atleast_2d(np.asarray(candidates, float))
+    n = candidates.shape[0]
+    n_take = min(int(n_points), n)
+    if n_take <= 0:
+        return np.empty((0, candidates.shape[1]), float), np.empty(0, float)
+
+    order = list(goal)
+    missing = set(order) - set(surrogates)
+    if missing:
+        raise KeyError(f"No surrogate for goal properties: {sorted(missing)}")
+
+    P = len(order)
+    mu = np.empty((P, n), float)
+    sd = np.empty((P, n), float)
+    for pi, name in enumerate(order):
+        pred = surrogates[name].predict(candidates)
+        mu[pi] = np.asarray(pred.mean, float).ravel()
+        sd[pi] = np.clip(np.asarray(pred.std, float).ravel(), 0.0, None)
+
+    specs = dict(goal)
+    cost_vals = None
+    if cost_fn is not None:
+        if cost_spec is None:
+            raise ValueError("cost_fn требует явный cost_spec.")
+        cost_vals = np.asarray(cost_fn(candidates), float).ravel()
+        specs[cost_name] = cost_spec
+    desir = Desirability(specs)
+
+    p_mult = np.ones(n, float)
+    if feasibility is not None:
+        p_feas = np.clip(np.asarray(feasibility(candidates), float).ravel(), 0.0, 1.0)
+        if p_feas.shape != (n,):
+            raise ValueError("feasibility должна вернуть по одной вероятности "
+                             f"на кандидата: {p_feas.shape} != ({n},).")
+        p_mult = p_mult * p_feas
+    if chance_constraints:
+        for prop, con in chance_constraints.items():
+            if prop not in surrogates:
+                raise KeyError(f"Нет суррогата для chance-constraint '{prop}'.")
+            pr = surrogates[prop].predict(candidates)
+            p_c = con.dfactor(np.asarray(pr.mean, float).ravel(),
+                              np.asarray(pr.std, float).ravel())
+            p_mult = p_mult * np.clip(np.asarray(p_c, float).ravel(), 0.0, 1.0)
+
+    rng = np.random.default_rng(seed)
+    S = max(int(n_mc), 32)
+    Z = rng.standard_normal((S, P, n))
+
+    means_dict = {nm: mu[pi] for pi, nm in enumerate(order)}
+    if cost_vals is not None:
+        means_dict[cost_name] = cost_vals
+    d_mean = np.asarray(desir.overall(means_dict), float).ravel()
+
+    sd_work = sd.copy()
+    taken = np.zeros(n, dtype=bool)
+    chosen_idx: List[int] = []
+    chosen_sc: List[float] = []
+
+    for _ in range(n_take):
+        props_mc: Dict[str, np.ndarray] = {}
+        for pi, name in enumerate(order):
+            y_mc = mu[pi][None, :] + sd_work[pi][None, :] * Z[:, pi, :]
+            props_mc[name] = y_mc.reshape(-1)
+        if cost_vals is not None:
+            props_mc[cost_name] = np.broadcast_to(cost_vals[None, :], (S, n)).reshape(-1)
+        d_mc = np.asarray(desir.overall(props_mc), float).reshape(S, n)
+        ei = np.clip(d_mc - float(d_best), 0.0, None).mean(axis=0) * p_mult
+
+        if float(np.max(np.where(taken, -np.inf, ei))) > 1e-12:
+            score = ei
+        else:
+            s_bar = sd_work.mean(axis=0)
+            smax = float(s_bar.max()) if s_bar.size else 0.0
+            s_n = s_bar / smax if smax > 0 else np.zeros_like(s_bar)
+            score = (0.75 * d_mean + 0.25 * s_n) * p_mult
+        score = np.where(taken, -np.inf, score)
+        j = int(np.argmax(score))
+        chosen_idx.append(j)
+        chosen_sc.append(float(score[j]))
+        taken[j] = True
+
+        if len(chosen_idx) < n_take:
+            rho_k = _kernel_corr_to_point(surrogates, order, candidates, candidates[j])
+            shrink = np.sqrt(np.clip(1.0 - rho_k ** 2, 0.0, 1.0))
+            sd_work = sd_work * shrink[None, :]
+
+    return candidates[chosen_idx], np.asarray(chosen_sc, float)
 
 
 def propose_by_score(candidates: np.ndarray, scores: np.ndarray,

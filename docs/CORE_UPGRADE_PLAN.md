@@ -45,7 +45,10 @@
 - Замена/усиление локального refine в `optimize_desirability`: Powell / Nelder-Mead / adaptive coordinate/trust-region поиск в `z`-пространстве (или псевдокомпонентах) с Sobol-мультистартом.
 - Подключение `qMC-EI` (поверх `src/optimize/voi.py`) + **Kriging Believer / fantasy update** для батчей из `q` точек с учётом `ChanceConstraint` и `gate_feasibility` (`Constrained qMC-EI`).
 
-**Статус:** ⬜ запланирован.
+**Статус:** ✅ завершён (`iter109`). Реализованы:
+- Векторизованный адаптивный `(1+λ)-ES` с 1/5 success rule и разреженными шагами в `optimize_desirability` (на 20D `DOE_561` при `n_candidates=400, refine_iters=80, n_starts=3` поднимает `d_overall` с `0.66 → 0.80–0.93` быстрее прежнего random-walk).
+- `propose_batch_qmc_ei` (`src/design/branches.py`) — Constrained qMC-EI по `Desirability.overall` с учётом `ChanceConstraint` и `gate_feasibility`, и Kriging Believer (`σ ← σ · √(1 − ρ_k²)`) в ARD-метрике ядра GP.
+- Подключено в `MixtureProcessRunner.propose_points(..., acquisition="auto"|"qmc_ei"|"blend")` (`"auto"` → `qmc_ei` по умолчанию, `"blend"` при явной передаче `explore_frac`).
 
 ---
 

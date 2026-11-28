@@ -271,6 +271,10 @@ def test_live_doe561_outlier_48_soft_exclude_readonly():
     idx_max, val_max = max(ts_vals, key=lambda kv: kv[1])
     assert val_max >= 2500.0
 
+    # В рабочем campaign.json точка #48 уже может быть мягко исключена — для
+    # честного сравнения с/без выброса в памяти сначала включаем её и снимаем warp.
+    r.include_response(idx_max, "ThermalStability", refit=False)
+    r.set_response_transform("ThermalStability", "none", refit=False)
     cv_before = r.surrogate_cv_report(["ThermalStability"], n_splits=5, seed=0)[0]
     r.exclude_response(idx_max, "ThermalStability", "выброс 3000 (предел прибора)")
     assert r.points[idx_max].Y["ThermalStability"] == val_max

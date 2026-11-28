@@ -19,15 +19,17 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from scipy import stats
+from scipy.optimize import minimize
 
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import (
     ConstantKernel, Matern, RBF, WhiteKernel,
 )
+from sklearn.linear_model import RidgeCV
 
 from ..core.linalg import n_scheffe_params, scheffe_matrix, scheffe_term_names
 from .scheffe import ScheffeModel
@@ -44,19 +46,164 @@ class _ConstantMean:
     ядро GP учится на реальной вариации, σ не схлопывается в 0.
     """
 
-    def __init__(self, value: float):
+    def __init__(self, value: float, var_mean: float = 0.0):
         self.value = float(value)
+        self.var_mean = float(max(var_mean, 0.0))
 
     def predict(self, X) -> np.ndarray:
         X = np.atleast_2d(np.asarray(X, dtype=float))
         return np.full(X.shape[0], self.value)
 
+    def predict_var(self, X) -> np.ndarray:
+        X = np.atleast_2d(np.asarray(X, dtype=float))
+        return np.full(X.shape[0], self.var_mean)
+
     def to_state(self) -> dict:
-        return {"model": "constant", "value": self.value}
+        return {"model": "constant", "value": self.value,
+                "var_mean": self.var_mean}
 
     @classmethod
     def from_state(cls, d: dict) -> "_ConstantMean":
-        return cls(d["value"])
+        return cls(d["value"], var_mean=float(d.get("var_mean", 0.0)))
+
+
+class _RidgeMean:
+    """Регуляризованный линейный тренд (RidgeCV) на стандартизованных осях (iter108)."""
+
+    def __init__(self, x_lo: np.ndarray, x_sp: np.ndarray,
+                 x_mean: np.ndarray, intercept: float, coef: np.ndarray,
+                 alpha: float, cov_scaled: np.ndarray, s2_resid: float,
+                 n_train: int):
+        self.x_lo = np.asarray(x_lo, dtype=float)
+        self.x_sp = np.asarray(x_sp, dtype=float)
+        self.x_mean = np.asarray(x_mean, dtype=float)
+        self.intercept = float(intercept)
+        self.coef = np.asarray(coef, dtype=float)
+        self.alpha = float(alpha)
+        self.cov_scaled = np.asarray(cov_scaled, dtype=float)
+        self.s2_resid = float(max(s2_resid, 0.0))
+        self.n_train = int(max(n_train, 1))
+
+    @classmethod
+    def fit_from_data(cls, X: np.ndarray, y: np.ndarray,
+                      x_lo: np.ndarray, x_sp: np.ndarray) -> "_RidgeMean":
+        X = np.atleast_2d(np.asarray(X, dtype=float))
+        y = np.asarray(y, dtype=float).ravel()
+        n, d = X.shape
+        Xs = (X - x_lo) / x_sp
+        x_mean = Xs.mean(axis=0)
+        Xc = Xs - x_mean
+        y_mean = float(y.mean())
+        yc = y - y_mean
+        if n >= 3:
+            rg = RidgeCV(alphas=np.logspace(-2, 3, 25), fit_intercept=False).fit(Xc, yc)
+            coef = np.asarray(rg.coef_, dtype=float).ravel()
+            alpha_best = float(rg.alpha_)
+        else:
+            coef, alpha_best = np.zeros(d, dtype=float), 1.0
+        resid = yc - Xc @ coef
+        A = Xc.T @ Xc + alpha_best * np.eye(d)
+        try:
+            cov_scaled = np.linalg.inv(A)
+        except np.linalg.LinAlgError:
+            cov_scaled = np.linalg.pinv(A)
+        dof = max(float(n) - float(np.trace(Xc @ cov_scaled @ Xc.T)) - 1.0, 1.0)
+        return cls(
+            x_lo=x_lo, x_sp=x_sp, x_mean=x_mean,
+            intercept=y_mean, coef=coef, alpha=alpha_best,
+            cov_scaled=cov_scaled, s2_resid=float(np.sum(resid ** 2) / dof),
+            n_train=n,
+        )
+
+    def predict(self, X) -> np.ndarray:
+        X = np.atleast_2d(np.asarray(X, dtype=float))
+        return self.intercept + ((X - self.x_lo) / self.x_sp - self.x_mean) @ self.coef
+
+    def predict_var(self, X) -> np.ndarray:
+        X = np.atleast_2d(np.asarray(X, dtype=float))
+        Xc = (X - self.x_lo) / self.x_sp - self.x_mean
+        quad = np.sum((Xc @ self.cov_scaled) * Xc, axis=1)
+        return np.maximum(self.s2_resid * (1.0 / self.n_train + quad), 0.0)
+
+    def to_state(self) -> dict:
+        return {
+            "model": "ridge", "x_lo": self.x_lo, "x_sp": self.x_sp,
+            "x_mean": self.x_mean, "intercept": self.intercept,
+            "coef": self.coef, "alpha": self.alpha,
+            "cov_scaled": self.cov_scaled, "s2_resid": self.s2_resid,
+            "n_train": self.n_train,
+        }
+
+    @classmethod
+    def from_state(cls, d: dict) -> "_RidgeMean":
+        return cls(
+            x_lo=np.asarray(d["x_lo"], dtype=float),
+            x_sp=np.asarray(d["x_sp"], dtype=float),
+            x_mean=np.asarray(d["x_mean"], dtype=float),
+            intercept=float(d["intercept"]),
+            coef=np.asarray(d["coef"], dtype=float),
+            alpha=float(d["alpha"]),
+            cov_scaled=np.asarray(d["cov_scaled"], dtype=float),
+            s2_resid=float(d.get("s2_resid", 0.0)),
+            n_train=int(d.get("n_train", 1)),
+        )
+
+
+def _make_dsp_map_optimizer(n_dims: int):
+    """Dimension-scaled MAP-оптимизатор GP (Hvarfner et al., ICML 2024).
+
+    Порядок theta для ``ConstantKernel * Matern/RBF(ARD) + WhiteKernel``:
+    ``[log(const), log(ls_0), ..., log(ls_{D-1}), log(noise)]``.
+
+    Приор накладывается ТОЛЬКО на ``log(ls_j) ~ N(√2 + 0.5·ln(D), 3)``
+    (канонический Hvarfner 2024): шум и амплитуда остаются свободными,
+    чтобы бесшумные/высокоточные отклики (например, гейт или плотность)
+    не притягивались к искусственно большому шуму. Если L-BFGS-B проваливается
+    в тривиальный чисто-шумовой минимум (``const < 1e-2``), делается страхующий
+    перезапуск с ``ls=1.0, noise=1e-3``.
+    """
+    d = max(int(n_dims), 1)
+    mu_ls = float(np.sqrt(2.0) + 0.5 * np.log(d))
+    inv_var_ls = 1.0 / 3.0
+
+    def _optimizer(obj_func, initial_theta, bounds):
+        def _penalized(theta):
+            nll, grad = obj_func(theta, eval_gradient=True)
+            if not np.isfinite(nll):
+                return 1e12, np.zeros_like(theta)
+            if len(theta) == d + 2:
+                diff = theta[1:1 + d] - mu_ls
+                pen = 0.5 * float(np.sum(diff * diff) * inv_var_ls)
+                g = np.array(grad, dtype=float)
+                g[1:1 + d] += diff * inv_var_ls
+                return float(nll + pen), g
+            return float(nll), np.asarray(grad, dtype=float)
+
+        res = minimize(
+            _penalized, initial_theta, method="L-BFGS-B", jac=True, bounds=bounds,
+        )
+        best_x, best_f = res.x, float(res.fun)
+        # Если L-BFGS-B сошёлся в чисто-шумовой или плоский локальный минимум
+        # (const < 1e-2 или noise > 0.7 при всех ls ≈ exp(mu_ls)), делаем
+        # страхующий перезапуск из умеренных ls=1.0 и малого шума 1e-3.
+        if len(initial_theta) == d + 2:
+            c_fit = float(np.exp(best_x[0]))
+            n_fit = float(np.exp(best_x[-1]))
+            if c_fit < 0.05 or n_fit > 0.7:
+                lo_b = np.array([b[0] for b in bounds], dtype=float)
+                hi_b = np.array([b[1] for b in bounds], dtype=float)
+                th2 = np.clip(
+                    np.concatenate([[0.0], np.zeros(d), [np.log(1e-3)]]),
+                    lo_b, hi_b,
+                )
+                res2 = minimize(
+                    _penalized, th2, method="L-BFGS-B", jac=True, bounds=bounds,
+                )
+                if np.isfinite(res2.fun) and float(res2.fun) < best_f:
+                    best_x, best_f = res2.x, float(res2.fun)
+        return best_x, best_f
+
+    return _optimizer
 
 
 def _min_pairwise_distance(X: np.ndarray) -> float:
@@ -80,13 +227,18 @@ class GPPrediction:
 
 
 class GPExpert:
-    """Gaussian-process expert with a Scheffe-polynomial mean."""
+    """Gaussian-process expert with a Scheffe/Ridge mean and DSP-MAP ARD kernel."""
 
     def __init__(self, mean_model: Union[str, int] = "quadratic",
                  kernel: str = "matern52", noise_floor: float = 1e-6,
                  n_restarts: int = 15, seed: Optional[int] = None,
                  names: Optional[Sequence[str]] = None,
-                 mean_min_dof: int = 3):
+                 mean_min_dof: int = 3,
+                 scale_inputs: bool = True,
+                 standardize_y: bool = True,
+                 use_dsp_prior: bool = True,
+                 regularize_mean: bool = True,
+                 kernel_features: Optional[Callable[[np.ndarray], np.ndarray]] = None):
         if kernel not in ("matern52", "rbf"):
             raise ValueError("kernel must be 'matern52' or 'rbf'.")
         self.mean_model = mean_model
@@ -95,20 +247,37 @@ class GPExpert:
         self.n_restarts = n_restarts
         self.seed = seed
         self.names = names
-        # запас степеней свободы остатков тренда: тренд порядка m допускается
-        # только при n ≥ p(m) + max(mean_min_dof, p(m)) — т.е. фактически
-        # n ≥ 2·p(m). Фиксированный запас в 3 dof недостаточен: при q=6
-        # quadratic (p=21) пускался уже при n=24 → 3 dof остатков, OLS почти
-        # интерполирует, σ схлопывается (cov95≈0.24) и GP «уверенно врёт»
-        # вплоть до n≈45 (iter30).
         self.mean_min_dof = int(mean_min_dof)
+        # iter108 (SOTA GP): поосевая нормировка X, стандартизация y,
+        # dimension-scaled MAP-приор (Hvarfner et al., ICML 2024),
+        # Ridge-регуляризация тренда в высокой размерности и B2a-хук kernel_features.
+        self.scale_inputs = bool(scale_inputs)
+        self.standardize_y = bool(standardize_y)
+        self.use_dsp_prior = bool(use_dsp_prior)
+        self.regularize_mean = bool(regularize_mean)
+        self.kernel_features = kernel_features
+
         self.mean_model_effective_: Union[str, int, None] = None
-        self.mean_: Optional[ScheffeModel] = None
+        self.mean_: Optional[Union[ScheffeModel, _ConstantMean, _RidgeMean]] = None
         self.gp_: Optional[GaussianProcessRegressor] = None
         self.block_effects_: Dict[int, float] = {}
         self.block_stats_: Optional[Dict[str, float]] = None
         self._blocks_train: Optional[np.ndarray] = None
+        self._x_lo_: Optional[np.ndarray] = None
+        self._x_sp_: Optional[np.ndarray] = None
+        self._y_scale_: float = 1.0
+        self._y_shift_: float = 0.0
+        self._X_scaled: Optional[np.ndarray] = None
+        self._resid_scaled: Optional[np.ndarray] = None
         self._fitted = False
+
+    def _transform_X_for_kernel(self, X: np.ndarray) -> np.ndarray:
+        """Перевести X в пространство ядра (kernel_features + per-axis [0, 1])."""
+        Z = (np.atleast_2d(np.asarray(self.kernel_features(X), dtype=float))
+             if self.kernel_features is not None else X)
+        if self._x_lo_ is not None and self._x_sp_ is not None:
+            return (Z - self._x_lo_) / self._x_sp_
+        return Z
 
     # ------------------------------------------------------------------
     def _resolve_mean_model(self, n: int, q: int, *, n_block_params: int = 0
@@ -208,8 +377,21 @@ class GPExpert:
                 stacklevel=3)
 
         if not use_blocks:
-            if eff == "constant":
-                self.mean_ = _ConstantMean(float(y.mean()) if n else 0.0)
+            use_ridge = (self.regularize_mean and q >= 8 and n < 5 * q
+                         and eff in ("linear", "constant"))
+            if eff == "constant" and not use_ridge:
+                v_m = float(np.var(y) / max(n, 1)) if n > 1 else 0.0
+                self.mean_ = _ConstantMean(float(y.mean()) if n else 0.0,
+                                           var_mean=v_m)
+            elif use_ridge and n >= 10:
+                x_lo = X.min(axis=0)
+                x_sp = X.max(axis=0) - x_lo
+                x_sp = np.where(x_sp > 1e-12, x_sp, 1.0)
+                self.mean_ = _RidgeMean.fit_from_data(X, y, x_lo, x_sp)
+            elif eff == "constant":
+                v_m = float(np.var(y) / max(n, 1)) if n > 1 else 0.0
+                self.mean_ = _ConstantMean(float(y.mean()) if n else 0.0,
+                                           var_mean=v_m)
             else:
                 self.mean_ = ScheffeModel(model=eff, names=self.names).fit(X, y)
             return y - self.mean_.predict(X), {}, None, None
@@ -264,14 +446,22 @@ class GPExpert:
         block_effects = {int(b): float(v) for b, v in zip(uniq, shrunk_vec)}
         blk_shift = np.array([block_effects[int(b)] for b in blk_arr], dtype=float)
 
-        # Пересчёт тренда Шеффе на y - blk_shift (при λ=0 совпадает с beta_red,
+        # Пересчёт тренда на y - blk_shift (при λ=0 совпадает с beta_red,
         # при λ=1 — с beta_tr_full)
         y_adj = y - blk_shift
-        beta_tr, _, _, _ = np.linalg.lstsq(F_tr, y_adj, rcond=None)
-
-        if eff == "constant":
-            self.mean_ = _ConstantMean(float(beta_tr[0]))
+        use_ridge = (self.regularize_mean and q >= 8 and n < 5 * q
+                     and eff in ("linear", "constant"))
+        if use_ridge and n >= 10:
+            x_lo = X.min(axis=0)
+            x_sp = X.max(axis=0) - x_lo
+            x_sp = np.where(x_sp > 1e-12, x_sp, 1.0)
+            self.mean_ = _RidgeMean.fit_from_data(X, y_adj, x_lo, x_sp)
+        elif eff == "constant":
+            v_m = float(np.var(y_adj) / max(n, 1)) if n > 1 else 0.0
+            self.mean_ = _ConstantMean(float(y_adj.mean()) if n else 0.0,
+                                       var_mean=v_m)
         else:
+            beta_tr, _, _, _ = np.linalg.lstsq(F_tr, y_adj, rcond=None)
             self.mean_ = self._build_scheffe_mean(
                 X, F_tr, y_adj, beta_tr, eff, p_blk)
 
@@ -294,7 +484,6 @@ class GPExpert:
     def fit(self, X, y, blocks: Optional[Sequence[int]] = None) -> "GPExpert":
         X = np.atleast_2d(np.asarray(X, dtype=float))
         y = np.asarray(y, dtype=float).ravel()
-        n, q = X.shape
 
         resid, blk_eff, blk_stats, blk_arr = self._fit_mean_and_blocks(
             X, y, blocks=blocks)
@@ -302,26 +491,78 @@ class GPExpert:
         self.block_stats_ = blk_stats
         self._blocks_train = blk_arr
 
-        # --- kernel on residuals ---
-        lb = max(_min_pairwise_distance(X), 1e-3)
-        ub = 1e3
-        ls0 = np.full(q, np.clip(np.sqrt(q) * lb, lb, ub))
-        const = ConstantKernel(np.var(resid) + 1e-6, (1e-6, 1e6))
+        # --- iter108: поосевое масштабирование входов (и опц. kernel_features) ---
+        Z = (np.atleast_2d(np.asarray(self.kernel_features(X), dtype=float))
+             if self.kernel_features is not None else X)
+        d_k = Z.shape[1]
+        if self.scale_inputs:
+            x_lo = Z.min(axis=0)
+            x_sp = Z.max(axis=0) - x_lo
+            x_sp = np.where(x_sp > 1e-12, x_sp, 1.0)
+            self._x_lo_, self._x_sp_ = x_lo, x_sp
+            X_fit = (Z - x_lo) / x_sp
+        else:
+            self._x_lo_, self._x_sp_ = None, None
+            X_fit = Z
+
+        # --- iter108: стандартизация остатков y перед GP ---
+        r_std = float(np.std(resid))
+        r_mean = float(np.mean(resid))
+        if self.standardize_y and r_std > 1e-12:
+            self._y_scale_ = r_std
+            self._y_shift_ = r_mean
+            r_fit = (resid - r_mean) / r_std
+        else:
+            self._y_scale_ = 1.0
+            self._y_shift_ = 0.0
+            r_fit = resid
+
+        # --- kernel on scaled residuals ---
+        var_r = float(np.var(r_fit))
+        if self.scale_inputs:
+            lb, ub = 0.05, 1e3
+            ls_init = float(min(np.sqrt(max(d_k, 1)), 2.5))
+            ls0 = np.full(d_k, np.clip(ls_init, lb, ub))
+        else:
+            lb = max(_min_pairwise_distance(X_fit), 1e-3)
+            ub = 1e3
+            ls0 = np.full(d_k, np.clip(np.sqrt(d_k) * lb, lb, ub))
+
+        if self.standardize_y and r_std > 1e-12:
+            c_bounds = (1e-4, 1e2)
+            nf_scaled = max(self.noise_floor / (self._y_scale_ ** 2), 1e-9)
+            n_bounds = (min(nf_scaled, 1e-6), 2.0)
+            c0 = float(np.clip(var_r if var_r > 0 else 1.0, c_bounds[0], c_bounds[1]))
+            n0 = float(np.clip(max(var_r * 0.02, nf_scaled), n_bounds[0], n_bounds[1]))
+        else:
+            c_bounds = (1e-6, 1e6)
+            n_bounds = (self.noise_floor, 1e2)
+            c0 = float(np.clip(var_r + 1e-6, c_bounds[0], c_bounds[1]))
+            n0 = float(np.clip(max(var_r * 0.1, self.noise_floor),
+                               n_bounds[0], n_bounds[1]))
+
+        const = ConstantKernel(c0, c_bounds)
         if self.kernel == "matern52":
             base = Matern(length_scale=ls0, nu=2.5, length_scale_bounds=(lb, ub))
         else:
             base = RBF(length_scale=ls0, length_scale_bounds=(lb, ub))
-        white = WhiteKernel(noise_level=max(np.var(resid) * 0.1, self.noise_floor),
-                            noise_level_bounds=(self.noise_floor, 1e2))
+        white = WhiteKernel(noise_level=n0, noise_level_bounds=n_bounds)
         kernel = const * base + white
 
+        use_map = (self.use_dsp_prior and self.scale_inputs
+                   and self.standardize_y and r_std > 1e-12 and d_k >= 6)
+        optimizer = (_make_dsp_map_optimizer(d_k) if use_map
+                     else "fmin_l_bfgs_b")
+
         gp = GaussianProcessRegressor(
-            kernel=kernel, alpha=0.0, normalize_y=False,
+            kernel=kernel, alpha=1e-10, normalize_y=False,
+            optimizer=optimizer,
             n_restarts_optimizer=self.n_restarts, random_state=self.seed,
         )
-        gp.fit(X, resid)
+        gp.fit(X_fit, r_fit)
         self.gp_ = gp
         self._X, self._resid = X, resid
+        self._X_scaled, self._resid_scaled = X_fit, r_fit
         self._fitted = True
         return self
 
@@ -348,45 +589,101 @@ class GPExpert:
                     f"Блок {b} не обучался в модели "
                     f"(известные блоки: {sorted(self.block_effects_.keys())}).")
             shift = float(self.block_effects_[b])
+        X_k = self._transform_X_for_kernel(X)
         if return_std:
-            resid_mean, resid_std = self.gp_.predict(X, return_std=True)
-            return GPPrediction(mean=trend + shift + resid_mean, std=resid_std)
-        resid_mean = self.gp_.predict(X, return_std=False)
+            resid_mean_s, resid_std_s = self.gp_.predict(X_k, return_std=True)
+            resid_mean = resid_mean_s * self._y_scale_ + self._y_shift_
+            var_gp = (resid_std_s * self._y_scale_) ** 2
+            var_tr_fn = getattr(self.mean_, "predict_var", None)
+            var_tr = var_tr_fn(X) if callable(var_tr_fn) else 0.0
+            std_tot = np.sqrt(np.maximum(var_gp + var_tr, 0.0))
+            return GPPrediction(mean=trend + shift + resid_mean, std=std_tot)
+        resid_mean_s = self.gp_.predict(X_k, return_std=False)
+        resid_mean = resid_mean_s * self._y_scale_ + self._y_shift_
         return trend + shift + resid_mean
 
     # ------------------------------------------------------------------
     def loo_scores(self, indices: Optional[Sequence[int]] = None
                    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Leave-one-out на ФИКСИРОВАННЫХ гиперпараметрах (iter104).
-
-        Закрытая форма Rasmussen & Williams §5.4.2: при ``α = K⁻¹r`` и
-        ``r`` — остатках после тренда, LOO-прогноз для обучающей точки ``i``
-        равен ``μ₋ᵢ = rᵢ − αᵢ/[K⁻¹]ᵢᵢ``, ``σ²₋ᵢ = 1/[K⁻¹]ᵢᵢ`` (``K`` включает
-        WhiteKernel — дисперсия несёт шум измерения). Тренд Шеффе и
-        гиперпараметры при этом НЕ переоцениваются — это приближение
-        «честного» LOO, но оно стоит одного обращения матрицы, а не ``n``
-        обучений, и его достаточно, чтобы сравнить две области обучения
-        одного отклика (:meth:`MixtureProcessRunner.training_scope_diagnostics`).
-
-        ``indices`` — какие обучающие точки оценивать (дефолт — все).
-        Возвращает ``(log_density, sq_error)`` по этим точкам: логарифм
-        предиктивной плотности наблюдения и квадрат ошибки среднего.
-        """
+        """Leave-one-out на ФИКСИРОВАННЫХ гиперпараметрах (iter104/iter108)."""
         self._check_fitted()
-        X = np.asarray(self._X, float)
-        r = np.asarray(self._resid, float).ravel()
-        idx = (np.arange(len(r)) if indices is None
+        X_k = np.asarray(
+            self._X_scaled if self._X_scaled is not None else self._X, float)
+        r_s = np.asarray(
+            self._resid_scaled if self._resid_scaled is not None else self._resid,
+            float).ravel()
+        scale = float(self._y_scale_)
+        idx = (np.arange(len(r_s)) if indices is None
                else np.asarray(list(indices), int))
-        K = self.gp_.kernel_(X)
-        K = K + 1e-12 * np.eye(len(r))          # численная страховка
+        K = self.gp_.kernel_(X_k)
+        K = K + 1e-12 * np.eye(len(r_s))
         Kinv = np.linalg.inv(K)
-        alpha = Kinv @ r
+        alpha = Kinv @ r_s
         diag = np.maximum(np.diag(Kinv), 1e-300)
-        mu = r - alpha / diag
-        var = 1.0 / diag
-        err2 = (r[idx] - mu[idx]) ** 2
-        logp = -0.5 * np.log(2.0 * np.pi * var[idx]) - err2 / (2.0 * var[idx])
+        mu_s = r_s - alpha / diag
+        var_s = 1.0 / diag
+        err2 = ((r_s[idx] - mu_s[idx]) * scale) ** 2
+        var = var_s[idx] * (scale ** 2)
+        logp = -0.5 * np.log(2.0 * np.pi * var) - err2 / (2.0 * var)
         return np.asarray(logp, float), np.asarray(err2, float)
+
+    def cv_scores(self, X, y, *, blocks: Optional[Sequence[int]] = None,
+                  n_splits: int = 5, seed: Optional[int] = None
+                  ) -> Dict[str, float]:
+        """Честная K-fold кросс-валидация с полным переобучением тренда/блоков/GP (iter108)."""
+        X = np.atleast_2d(np.asarray(X, dtype=float))
+        y = np.asarray(y, dtype=float).ravel()
+        n = len(y)
+        k = int(min(max(2, n_splits), n))
+        if n < 4:
+            return {"n": n, "n_splits": 0, "rmse": float("nan"),
+                    "r2": float("nan"), "nlpd": float("nan"),
+                    "cov95": float("nan")}
+        blk = (np.asarray(list(blocks), dtype=int).ravel()
+               if blocks is not None else None)
+        rng = np.random.default_rng(self.seed if seed is None else int(seed))
+        order = rng.permutation(n)
+        folds = np.array_split(order, k)
+        y_true_list, mu_list, sd_list = [], [], []
+        for te in folds:
+            mask = np.ones(n, dtype=bool)
+            mask[te] = False
+            tr = np.flatnonzero(mask)
+            sub = GPExpert(
+                mean_model=self.mean_model, kernel=self.kernel,
+                noise_floor=self.noise_floor,
+                n_restarts=min(self.n_restarts, 3),
+                seed=self.seed, names=self.names,
+                mean_min_dof=self.mean_min_dof,
+                scale_inputs=self.scale_inputs,
+                standardize_y=self.standardize_y,
+                use_dsp_prior=self.use_dsp_prior,
+                regularize_mean=self.regularize_mean,
+                kernel_features=self.kernel_features,
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                sub.fit(X[tr], y[tr], blocks=(blk[tr] if blk is not None else None))
+            pred = sub.predict(X[te], return_std=True)
+            mu_te = np.asarray(pred.mean, dtype=float).ravel()
+            if blk is not None and sub.block_effects_:
+                mu_te = mu_te + np.array([
+                    sub.block_effects_.get(int(b), 0.0) for b in blk[te]
+                ], dtype=float)
+            y_true_list.append(y[te])
+            mu_list.append(mu_te)
+            sd_list.append(np.maximum(np.asarray(pred.std, dtype=float).ravel(), 1e-12))
+        yt = np.concatenate(y_true_list)
+        mu = np.concatenate(mu_list)
+        sd = np.concatenate(sd_list)
+        err2 = (yt - mu) ** 2
+        sst = float(np.sum((yt - yt.mean()) ** 2))
+        rmse = float(np.sqrt(np.mean(err2)))
+        r2 = (1.0 - float(np.sum(err2)) / sst) if sst > 1e-30 else float("nan")
+        nlpd = float(np.mean(0.5 * np.log(2.0 * np.pi * sd ** 2) + 0.5 * err2 / (sd ** 2)))
+        cov95 = float(np.mean(np.abs(yt - mu) <= 1.96 * sd))
+        return {"n": int(n), "n_splits": int(k), "rmse": rmse,
+                "r2": float(r2), "nlpd": nlpd, "cov95": cov95}
 
     # ------------------------------------------------------------------
     @property
@@ -399,7 +696,7 @@ class GPExpert:
     @property
     def noise_level(self) -> float:
         self._check_fitted()
-        return float(self.gp_.kernel_.k2.noise_level)
+        return float(self.gp_.kernel_.k2.noise_level) * (float(self._y_scale_) ** 2)
 
     @property
     def log_marginal_likelihood(self) -> float:
@@ -420,7 +717,18 @@ class GPExpert:
             "kernel_theta": np.asarray(self.gp_.kernel_.theta),
             "X_train": np.asarray(self._X),
             "resid_train": np.asarray(self._resid),
+            "scale_inputs": bool(self.scale_inputs),
+            "standardize_y": bool(self.standardize_y),
+            "use_dsp_prior": bool(self.use_dsp_prior),
+            "regularize_mean": bool(self.regularize_mean),
+            "y_scale": float(self._y_scale_),
+            "y_shift": float(self._y_shift_),
         }
+        if self._x_lo_ is not None and self._x_sp_ is not None:
+            state["x_lo"] = np.asarray(self._x_lo_, dtype=float)
+            state["x_sp"] = np.asarray(self._x_sp_, dtype=float)
+        if self._X_scaled is not None and self.kernel_features is not None:
+            state["X_scaled_train"] = np.asarray(self._X_scaled, dtype=float)
         if self.block_effects_:
             state["block_effects"] = {int(k): float(v)
                                       for k, v in self.block_effects_.items()}
@@ -431,27 +739,60 @@ class GPExpert:
         return state
 
     @classmethod
-    def from_state(cls, d: dict) -> "GPExpert":
-        obj = cls(mean_model=d["mean_model"], kernel=d["kernel"],
-                  noise_floor=d.get("noise_floor", 1e-6), names=d.get("names"))
+    def from_state(cls, d: dict, *,
+                   kernel_features: Optional[Callable[[np.ndarray], np.ndarray]] = None
+                   ) -> "GPExpert":
+        # Обратная совместимость со старыми/golden-сейвами без ключей iter108:
+        # если ключей масштабирования нет, восстанавливаем без масштабирования.
+        has_x_scale = ("x_lo" in d and "x_sp" in d)
+        has_y_scale = ("y_scale" in d)
+        obj = cls(
+            mean_model=d["mean_model"], kernel=d["kernel"],
+            noise_floor=d.get("noise_floor", 1e-6), names=d.get("names"),
+            scale_inputs=bool(d.get("scale_inputs", has_x_scale)),
+            standardize_y=bool(d.get("standardize_y", has_y_scale)),
+            use_dsp_prior=bool(d.get("use_dsp_prior", has_y_scale)),
+            regularize_mean=bool(d.get("regularize_mean", False)),
+            kernel_features=kernel_features,
+        )
         obj.mean_model_effective_ = d.get("mean_model_effective", d["mean_model"])
-        if d["scheffe"].get("model") == "constant":
+        m_kind = d["scheffe"].get("model")
+        if m_kind == "constant":
             obj.mean_ = _ConstantMean.from_state(d["scheffe"])
+        elif m_kind == "ridge":
+            obj.mean_ = _RidgeMean.from_state(d["scheffe"])
         else:
             obj.mean_ = ScheffeModel.from_state(d["scheffe"])
-        X = np.asarray(d["X_train"]); resid = np.asarray(d["resid_train"])
-        q = X.shape[1]
-        if d["kernel"] == "matern52":
-            base = Matern(length_scale=np.ones(q), nu=2.5)
+
+        X = np.asarray(d["X_train"], dtype=float)
+        resid = np.asarray(d["resid_train"], dtype=float)
+        obj._x_lo_ = np.asarray(d["x_lo"], dtype=float) if has_x_scale else None
+        obj._x_sp_ = np.asarray(d["x_sp"], dtype=float) if has_x_scale else None
+        obj._y_scale_ = float(d.get("y_scale", 1.0))
+        obj._y_shift_ = float(d.get("y_shift", 0.0))
+
+        if "X_scaled_train" in d:
+            X_fit = np.asarray(d["X_scaled_train"], dtype=float)
         else:
-            base = RBF(length_scale=np.ones(q))
+            X_fit = obj._transform_X_for_kernel(X)
+        r_fit = ((resid - obj._y_shift_) / obj._y_scale_
+                 if abs(obj._y_scale_ - 1.0) > 0 or obj._y_shift_ != 0.0
+                 else resid)
+
+        d_k = X_fit.shape[1]
+        if d["kernel"] == "matern52":
+            base = Matern(length_scale=np.ones(d_k), nu=2.5)
+        else:
+            base = RBF(length_scale=np.ones(d_k))
         kernel = ConstantKernel(1.0) * base + WhiteKernel(1.0)
         kernel = kernel.clone_with_theta(np.asarray(d["kernel_theta"]))
-        gp = GaussianProcessRegressor(kernel=kernel, alpha=0.0,
+        alpha_val = 1e-10 if (has_x_scale or has_y_scale) else 0.0
+        gp = GaussianProcessRegressor(kernel=kernel, alpha=alpha_val,
                                       optimizer=None, normalize_y=False)
-        gp.fit(X, resid)                       # no optimisation, just Cholesky
+        gp.fit(X_fit, r_fit)                    # no optimisation, just Cholesky
         obj.gp_ = gp
         obj._X, obj._resid = X, resid
+        obj._X_scaled, obj._resid_scaled = X_fit, r_fit
         obj.block_effects_ = {int(k): float(v)
                               for k, v in (d.get("block_effects") or {}).items()}
         obj.block_stats_ = (dict(d["block_stats"])

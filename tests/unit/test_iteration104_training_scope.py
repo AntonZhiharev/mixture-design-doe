@@ -348,15 +348,19 @@ def test_loo_scores_closed_form_matches_refit_on_fixed_hyperparameters():
     gp = GPExpert(mean_model="linear", n_restarts=1, seed=0).fit(X, y)
     logp, err2 = gp.loo_scores()
     assert logp.shape == err2.shape == (14,)
-    r = gp._resid
+    X_k = gp._X_scaled if gp._X_scaled is not None else gp._X
+    r_s = gp._resid_scaled if gp._resid_scaled is not None else gp._resid
+    scale = float(gp._y_scale_)
     for i in (0, 5, 13):
         keep = np.delete(np.arange(14), i)
         g = GaussianProcessRegressor(kernel=gp.gp_.kernel_, alpha=0.0,
                                      optimizer=None, normalize_y=False
-                                     ).fit(X[keep], r[keep])
-        mu, sd = g.predict(X[[i]], return_std=True)
-        assert (r[i] - mu[0]) ** 2 == pytest.approx(err2[i], rel=1e-5, abs=1e-9)
-        lp = -0.5 * np.log(2 * np.pi * sd[0] ** 2) - err2[i] / (2 * sd[0] ** 2)
+                                     ).fit(X_k[keep], r_s[keep])
+        mu_s, sd_s = g.predict(X_k[[i]], return_std=True)
+        err2_i = ((r_s[i] - mu_s[0]) * scale) ** 2
+        sd_i = sd_s[0] * scale
+        assert err2_i == pytest.approx(err2[i], rel=1e-5, abs=1e-9)
+        lp = -0.5 * np.log(2 * np.pi * sd_i ** 2) - err2_i / (2 * sd_i ** 2)
         assert lp == pytest.approx(logp[i], rel=1e-5, abs=1e-7)
     sub_lp, _ = gp.loo_scores([2, 3])
     np.testing.assert_allclose(sub_lp, logp[[2, 3]])

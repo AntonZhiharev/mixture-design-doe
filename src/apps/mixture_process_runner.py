@@ -1358,6 +1358,56 @@ class MixtureProcessRunner:
             })
         return rows
 
+    def surrogate_cv_report(self, properties: Optional[Sequence[str]] = None, *,
+                            n_splits: int = 5, seed: Optional[int] = None
+                            ) -> List[Dict[str, Any]]:
+        """iter108: честная K-fold кросс-валидация обученных суррогатов (read-only).
+
+        Для каждого свойства из ``properties`` (по умолчанию — все обученные)
+        вызывает :meth:`GPExpert.cv_scores` с полным переобучением тренда,
+        блоков и GP на каждом фолде (без утечки тренда, в отличие от быстрого
+        ``loo_scores``). Возвращает список словарей:
+        ``property, scope, n, n_splits, rmse, r2, nlpd, cov95, mean_model``.
+        """
+        names = (list(self.property_names) if properties is None
+                 else [str(p) for p in properties])
+        unknown = [p for p in names if p not in self.prop_index]
+        if unknown:
+            raise KeyError(f"Свойства {unknown} не найдены в проекте "
+                           f"{self.property_names}.")
+        hist: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+        hist_blocks: Optional[np.ndarray] = None
+        act_blocks = np.asarray(self.point_blocks(), dtype=int)
+        rows: List[Dict[str, Any]] = []
+        for name in names:
+            gp = self.surrogates.get(name)
+            if gp is None:
+                continue
+            i = self.prop_index[name]
+            scope = self.training_scope(name)
+            if scope == SCOPE_HISTORY:
+                if hist is None:
+                    hist = self._history_arrays()
+                    hist_blocks = np.asarray(self._history_blocks(), dtype=int)
+                Xtr, col, btr = hist[0], hist[1][:, i], hist_blocks
+            else:
+                Xtr, col, btr = self.X, self.Y[:, i], act_blocks
+            mask = np.isfinite(col)
+            blk_arg = (btr[mask] if btr is not None and len(btr) == len(col)
+                       else None)
+            sc = gp.cv_scores(
+                Xtr[mask], col[mask], blocks=blk_arg,
+                n_splits=int(n_splits),
+                seed=(self.seed if seed is None else int(seed)),
+            )
+            rows.append({
+                "property": name,
+                "scope": scope,
+                "mean_model": type(gp.mean_).__name__,
+                **sc,
+            })
+        return rows
+
     def _history_arrays(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """iter104: ``(X, Y, inside)`` ВСЕЙ истории в координатах текущей
         схемы (активный пул + точки вне области); MISSING → NaN как в

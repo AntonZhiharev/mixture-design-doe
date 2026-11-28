@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from scipy import stats
@@ -32,6 +32,7 @@ from sklearn.gaussian_process.kernels import (
 from sklearn.linear_model import RidgeCV
 
 from ..core.linalg import n_scheffe_params, scheffe_matrix, scheffe_term_names
+from .output_warp import OUTPUT_TRANSFORMS, OutputWarp
 from .scheffe import ScheffeModel
 
 _ORDER_NAMES = {1: "linear", 2: "quadratic", 3: "cubic",
@@ -238,9 +239,15 @@ class GPExpert:
                  standardize_y: bool = True,
                  use_dsp_prior: bool = True,
                  regularize_mean: bool = True,
-                 kernel_features: Optional[Callable[[np.ndarray], np.ndarray]] = None):
+                 kernel_features: Optional[Callable[[np.ndarray], np.ndarray]] = None,
+                 y_transform: str = "none",
+                 y_transform_params: Optional[Dict[str, Any]] = None):
         if kernel not in ("matern52", "rbf"):
             raise ValueError("kernel must be 'matern52' or 'rbf'.")
+        yt = str(y_transform or "none").strip().lower()
+        if yt not in OUTPUT_TRANSFORMS:
+            raise ValueError(
+                f"y_transform must be one of {OUTPUT_TRANSFORMS}, got '{y_transform}'.")
         self.mean_model = mean_model
         self.kernel = kernel
         self.noise_floor = noise_floor
@@ -256,6 +263,10 @@ class GPExpert:
         self.use_dsp_prior = bool(use_dsp_prior)
         self.regularize_mean = bool(regularize_mean)
         self.kernel_features = kernel_features
+        # iter111 (Output Warping): обратимая трансформация отклика
+        self.y_transform: str = yt
+        self.y_transform_params: Dict[str, Any] = dict(y_transform_params or {})
+        self.y_warp_: OutputWarp = OutputWarp(yt, self.y_transform_params)
 
         self.mean_model_effective_: Union[str, int, None] = None
         self.mean_: Optional[Union[ScheffeModel, _ConstantMean, _RidgeMean]] = None
@@ -485,8 +496,12 @@ class GPExpert:
         X = np.atleast_2d(np.asarray(X, dtype=float))
         y = np.asarray(y, dtype=float).ravel()
 
+        # iter111: обратимая трансформация отклика до тренда/блоков/GP
+        self.y_warp_ = OutputWarp(self.y_transform, self.y_transform_params).fit(y)
+        y_w = self.y_warp_.forward(y)
+
         resid, blk_eff, blk_stats, blk_arr = self._fit_mean_and_blocks(
-            X, y, blocks=blocks)
+            X, y_w, blocks=blocks)
         self.block_effects_ = blk_eff
         self.block_stats_ = blk_stats
         self._blocks_train = blk_arr
@@ -590,14 +605,18 @@ class GPExpert:
                     f"(известные блоки: {sorted(self.block_effects_.keys())}).")
             shift = float(self.block_effects_[b])
         X_k = self._transform_X_for_kernel(X)
-        if return_std:
+        if return_std or self.y_warp_.kind != "none":
             resid_mean_s, resid_std_s = self.gp_.predict(X_k, return_std=True)
             resid_mean = resid_mean_s * self._y_scale_ + self._y_shift_
             var_gp = (resid_std_s * self._y_scale_) ** 2
             var_tr_fn = getattr(self.mean_, "predict_var", None)
             var_tr = var_tr_fn(X) if callable(var_tr_fn) else 0.0
-            std_tot = np.sqrt(np.maximum(var_gp + var_tr, 0.0))
-            return GPPrediction(mean=trend + shift + resid_mean, std=std_tot)
+            mu_w = trend + shift + resid_mean
+            sd_w = np.sqrt(np.maximum(var_gp + var_tr, 0.0))
+            if self.y_warp_.kind != "none":
+                mu_y, sd_y = self.y_warp_.inverse_moments(mu_w, sd_w)
+                return GPPrediction(mean=mu_y, std=sd_y) if return_std else mu_y
+            return GPPrediction(mean=mu_w, std=sd_w)
         resid_mean_s = self.gp_.predict(X_k, return_std=False)
         resid_mean = resid_mean_s * self._y_scale_ + self._y_shift_
         return trend + shift + resid_mean
@@ -660,19 +679,30 @@ class GPExpert:
                 use_dsp_prior=self.use_dsp_prior,
                 regularize_mean=self.regularize_mean,
                 kernel_features=self.kernel_features,
+                y_transform=self.y_transform,
+                y_transform_params=self.y_transform_params,
             )
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 sub.fit(X[tr], y[tr], blocks=(blk[tr] if blk is not None else None))
-            pred = sub.predict(X[te], return_std=True)
-            mu_te = np.asarray(pred.mean, dtype=float).ravel()
             if blk is not None and sub.block_effects_:
-                mu_te = mu_te + np.array([
-                    sub.block_effects_.get(int(b), 0.0) for b in blk[te]
-                ], dtype=float)
+                mu_te = np.empty(len(te), dtype=float)
+                sd_te = np.empty(len(te), dtype=float)
+                for j, idx_pt in enumerate(te):
+                    b_id = int(blk[idx_pt])
+                    pr = sub.predict(
+                        X[idx_pt:idx_pt + 1], return_std=True,
+                        block=(b_id if b_id in sub.block_effects_ else None),
+                    )
+                    mu_te[j] = float(pr.mean[0])
+                    sd_te[j] = float(pr.std[0])
+            else:
+                pred = sub.predict(X[te], return_std=True)
+                mu_te = np.asarray(pred.mean, dtype=float).ravel()
+                sd_te = np.asarray(pred.std, dtype=float).ravel()
             y_true_list.append(y[te])
             mu_list.append(mu_te)
-            sd_list.append(np.maximum(np.asarray(pred.std, dtype=float).ravel(), 1e-12))
+            sd_list.append(np.maximum(sd_te, 1e-12))
         yt = np.concatenate(y_true_list)
         mu = np.concatenate(mu_list)
         sd = np.concatenate(sd_list)
@@ -736,6 +766,9 @@ class GPExpert:
             state["block_stats"] = dict(self.block_stats_)
         if self._blocks_train is not None:
             state["blocks_train"] = np.asarray(self._blocks_train, dtype=int)
+        if self.y_warp_.kind != "none":
+            state["y_transform"] = self.y_warp_.kind
+            state["y_warp"] = self.y_warp_.to_state()
         return state
 
     @classmethod
@@ -746,6 +779,10 @@ class GPExpert:
         # если ключей масштабирования нет, восстанавливаем без масштабирования.
         has_x_scale = ("x_lo" in d and "x_sp" in d)
         has_y_scale = ("y_scale" in d)
+        warp_d = d.get("y_warp")
+        y_tf = str(d.get("y_transform", "none") or "none")
+        y_tf_params = (dict(warp_d.get("params") or {})
+                       if isinstance(warp_d, dict) else None)
         obj = cls(
             mean_model=d["mean_model"], kernel=d["kernel"],
             noise_floor=d.get("noise_floor", 1e-6), names=d.get("names"),
@@ -754,7 +791,11 @@ class GPExpert:
             use_dsp_prior=bool(d.get("use_dsp_prior", has_y_scale)),
             regularize_mean=bool(d.get("regularize_mean", False)),
             kernel_features=kernel_features,
+            y_transform=y_tf,
+            y_transform_params=y_tf_params,
         )
+        if isinstance(warp_d, dict):
+            obj.y_warp_ = OutputWarp.from_state(warp_d)
         obj.mean_model_effective_ = d.get("mean_model_effective", d["mean_model"])
         m_kind = d["scheffe"].get("model")
         if m_kind == "constant":

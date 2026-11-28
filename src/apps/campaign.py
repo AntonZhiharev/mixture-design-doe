@@ -1268,6 +1268,21 @@ class CampaignController:
                 "name": br.name, "description": br.description,
                 "tags": list(br.tags)}
 
+    # -- iter111: Output Warping (проектный уровень) --------------------------
+    def set_response_transform(self, response: str, kind: Optional[str],
+                               **params: Any) -> Dict[str, Any]:
+        """iter111: задать/снять трансформацию отклика (none/log/yeo_johnson/logit)."""
+        return self.runner.set_response_transform(response, kind, **params)
+
+    def compare_response_transforms(
+        self, response: str,
+        candidates: Optional[Sequence[Any]] = None, *,
+        n_splits: int = 5, seed: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """iter111: read-only K-fold CV сравнение output warping для отклика."""
+        return self.runner.compare_response_transforms(
+            response, candidates=candidates, n_splits=n_splits, seed=seed)
+
     # -- §17.5 (Ш4) РУЧНОЕ создание ветки: мультицель + роли + ценовая нога --
     def _default_rho_goal_spec(self, rho: str) -> DesirabilitySpec:
         """iter75: дефолтная цель ``min`` по ρ, когда проект объявил её целевой.

@@ -69,6 +69,7 @@ from ..design.move_bounds import (move_bounds, handle_dropped_fixed,
                                   BORDER_HARD, BORDER_SOFT, boundary_hits,
                                   _var_bounds)
 from ..models.gp_expert import GPExpert
+from ..models.output_warp import OUTPUT_TRANSFORMS, OutputWarp
 from ..design.blocking import assign_blocks_start, blocking_diagnostics
 from ..design.block_model import build_model_terms, model_matrix
 from ..design.augmented import build_moments
@@ -262,6 +263,9 @@ class MixtureProcessRunner:
         # (та же физика снаружи области — польза; другой режим — вред: общие
         # гиперпараметры GP искривятся под чужие точки).
         self._training_scope: Dict[str, str] = {}
+        # iter111: per-response обратимая трансформация отклика (Output Warping)
+        # {отклик: {"kind": "log"|"yeo_johnson"|"logit", ...params}}; отсутствие = none.
+        self._response_transforms: Dict[str, Dict[str, Any]] = {}
 
         # §15.0.3: после движения границ области (move_region) точки, выпавшие из
         # НОВОЙ области, легально исключаются из активного pool по политике
@@ -1386,8 +1390,12 @@ class MixtureProcessRunner:
             self._surrogate_n_train[name] = n_meas
             if n_meas == 0:
                 continue
+            tf_cfg = self._response_transforms.get(name) or {}
+            tf_kind = str(tf_cfg.get("kind", "none"))
+            tf_params = {k: v for k, v in tf_cfg.items() if k != "kind"}
             gp = GPExpert(mean_model=self.gp_mean_model, kernel=self.gp_kernel,
-                          seed=self.seed, n_restarts=self.n_restarts)
+                          seed=self.seed, n_restarts=self.n_restarts,
+                          y_transform=tf_kind, y_transform_params=tf_params)
             blk_arg = btr[mask] if btr is not None and len(btr) == len(col) else None
             self.surrogates[name] = gp.fit(Xtr[mask], col[mask], blocks=blk_arg)
 
@@ -1477,6 +1485,137 @@ class MixtureProcessRunner:
                 "property": name,
                 "scope": scope,
                 "mean_model": type(gp.mean_).__name__,
+                "y_transform": str(getattr(gp, "y_transform", "none")),
+                **sc,
+            })
+        return rows
+
+    # ------------------------------------------------------------------
+    # iter111: Output Warping — per-response трансформации и CV-сравнение
+    # ------------------------------------------------------------------
+    def _validate_response_transform(self, kind: str,
+                                     params: Dict[str, Any]) -> Dict[str, Any]:
+        k = str(kind or "none").strip().lower()
+        if k not in OUTPUT_TRANSFORMS:
+            raise ValueError(
+                f"Неизвестный y_transform '{kind}': допустимы {OUTPUT_TRANSFORMS}.")
+        cfg: Dict[str, Any] = {"kind": k}
+        if k == "logit":
+            if "lo" not in params or "hi" not in params:
+                raise ValueError(
+                    "y_transform='logit' требует границы lo и hi (lo < hi).")
+            lo, hi = float(params["lo"]), float(params["hi"])
+            if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
+                raise ValueError(
+                    f"y_transform='logit': требуется lo < hi, дано ({lo}, {hi}).")
+            cfg["lo"] = lo
+            cfg["hi"] = hi
+            if "eps" in params and params["eps"] is not None:
+                eps = float(params["eps"])
+                if not (0.0 < eps < 0.25):
+                    raise ValueError(
+                        f"y_transform='logit': eps должен быть в (0, 0.25), дано {eps}.")
+                cfg["eps"] = eps
+        elif k == "log" and "shift" in params and params["shift"] is not None:
+            cfg["shift"] = float(params["shift"])
+        elif k == "yeo_johnson" and "lmbda" in params and params["lmbda"] is not None:
+            cfg["lmbda"] = float(params["lmbda"])
+        return cfg
+
+    def set_response_transform(self, response: str, kind: Optional[str], *,
+                               refit: bool = True, **params: Any
+                               ) -> Dict[str, Any]:
+        """iter111: задать/снять трансформацию отклика (none|log|yeo_johnson|logit)."""
+        resp = str(response)
+        if resp not in self.prop_index:
+            raise KeyError(
+                f"Отклик '{resp}' не среди свойств оракула {list(self.property_names)}.")
+        k = "none" if kind is None else str(kind).strip().lower()
+        prev = self.response_transform(resp)
+        if k == "none":
+            self._response_transforms.pop(resp, None)
+            after: Dict[str, Any] = {"kind": "none"}
+        else:
+            cfg = self._validate_response_transform(k, dict(params))
+            self._response_transforms[resp] = cfg
+            after = dict(cfg)
+        if refit and self.points:
+            self.fit_surrogates()
+        return {"response": resp, "before": prev, "after": after}
+
+    def response_transform(self, response: str) -> Dict[str, Any]:
+        """iter111: текущая конфигурация трансформации отклика (копия)."""
+        resp = str(response)
+        if resp not in self.prop_index:
+            raise KeyError(
+                f"Отклик '{resp}' не среди свойств оракула {list(self.property_names)}.")
+        cfg = self._response_transforms.get(resp)
+        return dict(cfg) if cfg else {"kind": "none"}
+
+    def response_transforms(self) -> Dict[str, Dict[str, Any]]:
+        """iter111: все заданные (не-none) трансформации откликов (копия)."""
+        return {k: dict(v) for k, v in self._response_transforms.items()}
+
+    def compare_response_transforms(
+        self, response: str,
+        candidates: Optional[Sequence[Any]] = None, *,
+        n_splits: int = 5, seed: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """iter111: честное K-fold CV сравнение output warping для отклика (read-only)."""
+        resp = str(response)
+        if resp not in self.prop_index:
+            raise KeyError(
+                f"Отклик '{resp}' не среди свойств оракула {list(self.property_names)}.")
+        if self.X is None or len(self.X) == 0:
+            self._rebuild_arrays()
+        i = self.prop_index[resp]
+        scope = self.training_scope(resp)
+        if scope == SCOPE_HISTORY:
+            hist = self._history_arrays()
+            pts = self._migrated_points(include_outside=True)
+            btr = np.asarray(self._history_blocks(), dtype=int)
+            Xtr, col = hist[0], hist[1][:, i]
+        else:
+            pts = self._migrated_points()
+            btr = np.asarray(self.point_blocks(), dtype=int)
+            Xtr, col = self.X, self.Y[:, i]
+        mask = np.isfinite(col) & self._not_excluded_mask(pts, resp)
+        Xm, ym = Xtr[mask], col[mask]
+        bm = btr[mask] if btr is not None and len(btr) == len(col) else None
+
+        if candidates is None:
+            specs: List[Dict[str, Any]] = [{"kind": "none"}]
+            if ym.size > 0 and float(np.min(ym)) > 0.0:
+                specs.append({"kind": "log"})
+            specs.append({"kind": "yeo_johnson"})
+        else:
+            specs = []
+            for c in candidates:
+                if isinstance(c, str):
+                    specs.append(self._validate_response_transform(c, {}))
+                elif isinstance(c, Mapping):
+                    k = str(c.get("kind", "none"))
+                    p = {kk: vv for kk, vv in c.items() if kk != "kind"}
+                    specs.append(self._validate_response_transform(k, p))
+                else:
+                    raise TypeError(f"Неподдерживаемый spec кандидата: {c!r}.")
+
+        cv_seed = self.seed if seed is None else int(seed)
+        rows: List[Dict[str, Any]] = []
+        for sp in specs:
+            k = sp["kind"]
+            p = {kk: vv for kk, vv in sp.items() if kk != "kind"}
+            gp = GPExpert(
+                mean_model=self.gp_mean_model, kernel=self.gp_kernel,
+                seed=self.seed, n_restarts=self.n_restarts,
+                y_transform=k, y_transform_params=p,
+            )
+            sc = gp.cv_scores(Xm, ym, blocks=bm, n_splits=int(n_splits), seed=cv_seed)
+            rows.append({
+                "property": resp,
+                "y_transform": k,
+                "params": dict(p),
+                "scope": scope,
                 **sc,
             })
         return rows

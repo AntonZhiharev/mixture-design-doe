@@ -292,6 +292,12 @@ def runner_to_state(runner: MixtureProcessRunner, *,
             "training_scope": {str(k): str(v) for k, v in
                                (getattr(runner, "_training_scope", {})
                                 or {}).items()},
+            # iter111: per-response обратимые трансформации откликов (Output Warping)
+            "response_transforms": {
+                str(k): dict(v) for k, v in
+                (getattr(runner, "_response_transforms", {}) or {}).items()
+                if v and str(v.get("kind", "none")) != "none"
+            },
             "border_origin": dict(getattr(runner, "_border_origin", {}) or {}),
 
             # iter31: проектные функциональные группы (политика сэмплирования)
@@ -474,6 +480,13 @@ def runner_from_state(state: Dict[str, Any], *, oracle: Any = None,
                              f"неизвестна ({TRAINING_SCOPES}).")
         if str(scope) != SCOPE_ACTIVE:
             runner._training_scope[str(prop)] = str(scope)
+    # iter111: per-response трансформации откликов (восстанавливаем ДО fit_surrogates)
+    r_tfs = r.get("response_transforms", {}) or {}
+    for prop, cfg in r_tfs.items():
+        if isinstance(cfg, dict) and str(cfg.get("kind", "none")) != "none":
+            p_kw = {k: v for k, v in cfg.items() if k != "kind"}
+            runner.set_response_transform(str(prop), str(cfg["kind"]),
+                                          refit=False, **p_kw)
     # iter100: гейт измеримости ветки — штатным сеттером (валидация отклика).
     for bid, g in (r.get("branch_gate", {}) or {}).items():
         if g:

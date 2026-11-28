@@ -1,0 +1,442 @@
+"""apps/campaign_viz.py — iter107: корреляционный анализ и взаимодействия 1..4 порядка.
+
+Чистый слой (без Streamlit):
+  * ``correlation_matrix_factors_responses`` — матрица (mixture + process [+ Блок]) × отклики
+    с матрицами p-values и парных размеров выборки ``n``;
+  * ``correlation_matrix_responses`` — матрица отклики × отклики (r, p, n);
+  * ``higher_order_correlations`` — корреляции полиномиальных/производных термов
+    выбранных факторов степени 1..4 с откликом (Pearson/Spearman, p-value,
+    BH-FDR ``q_value``, защита от комбинаторного взрыва);
+  * ``top_factors_by_first_order`` — пресет выбора топ-K факторов по |r| 1-го порядка;
+  * ``make_correlation_heatmap`` и ``make_interactions_bar_chart`` — интерактивные
+    фигуры Plotly для UI.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import combinations, combinations_with_replacement
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+
+VALID_METHODS = ("pearson", "spearman")
+MAX_INTERACTION_TERMS = 20000
+
+
+@dataclass
+class CorrelationMatrixResult:
+    """Результат расчёта матрицы корреляций (r, p-values, парные n)."""
+
+    corr: pd.DataFrame
+    pvalues: pd.DataFrame
+    counts: pd.DataFrame
+    method: str
+
+
+def _pairwise_corr(x: np.ndarray, y: np.ndarray, method: str) -> Tuple[float, float, int]:
+    """Парная корреляция Пирсона или Спирмена с отбрасыванием NaN и констант."""
+    mask = np.isfinite(x) & np.isfinite(y)
+    n = int(mask.sum())
+    if n < 3:
+        return float("nan"), float("nan"), n
+    xv = x[mask]
+    yv = y[mask]
+    if float(np.std(xv)) <= 1e-15 or float(np.std(yv)) <= 1e-15:
+        return float("nan"), float("nan"), n
+    if method == "pearson":
+        res = stats.pearsonr(xv, yv)
+        return float(res.statistic), float(res.pvalue), n
+    res = stats.spearmanr(xv, yv)
+    return float(res.statistic), float(res.pvalue), n
+
+
+def _benjamini_hochberg(pvalues: np.ndarray) -> np.ndarray:
+    """FDR-поправка Беньямини–Хохберга (q-values); NaN остаются NaN."""
+    p = np.asarray(pvalues, dtype=float)
+    q = np.full_like(p, np.nan, dtype=float)
+    valid = np.flatnonzero(np.isfinite(p))
+    m = len(valid)
+    if m == 0:
+        return q
+    pv = p[valid]
+    order = np.argsort(pv)
+    ranked = pv[order]
+    adj = np.empty(m, dtype=float)
+    running = 1.0
+    for k in range(m - 1, -1, -1):
+        val = ranked[k] * m / float(k + 1)
+        running = min(running, val)
+        adj[k] = min(1.0, max(0.0, running))
+    inv = np.empty(m, dtype=float)
+    inv[order] = adj
+    q[valid] = inv
+    return q
+
+
+def _extract_factor_table(runner, *, include_block: bool = True,
+                          use_real_process: bool = True) -> pd.DataFrame:
+    """Извлечь DataFrame факторов активной базы: mixture + process [+ Блок]."""
+    X = getattr(runner, "X", None)
+    if X is None or len(X) == 0:
+        raise ValueError("Общая база пуста — сначала зафиксируйте измерения.")
+    X = np.atleast_2d(np.asarray(X, dtype=float))
+    sch = runner.current_schema
+    mix_names = list(sch.mixture_names)
+    proc_names = list(sch.process_names)
+    q = len(mix_names)
+    d = len(proc_names)
+
+    cols: Dict[str, np.ndarray] = {}
+    for j, nm in enumerate(mix_names):
+        cols[nm] = X[:, j].copy()
+
+    if d > 0:
+        pb = sch.process_block()
+        proc_mat = X[:, q:q + d].copy()
+        if use_real_process and pb is not None:
+            for i in range(len(proc_mat)):
+                proc_mat[i] = pb.from_code(proc_mat[i])
+        for j, nm in enumerate(proc_names):
+            cols[nm] = proc_mat[:, j]
+
+    if include_block:
+        blocks = np.asarray(runner.point_blocks(), dtype=float)
+        if len(blocks) == len(X) and len(set(blocks.tolist())) >= 2:
+            cols["Блок"] = blocks
+    return pd.DataFrame(cols)
+
+
+def _extract_response_table(runner, responses: Optional[Sequence[str]] = None
+                            ) -> pd.DataFrame:
+    """Извлечь DataFrame откликов активной базы (MISSING → NaN)."""
+    Y = getattr(runner, "Y", None)
+    if Y is None or len(Y) == 0:
+        raise ValueError("Общая база пуста — сначала зафиксируйте измерения.")
+    Y = np.atleast_2d(np.asarray(Y, dtype=float))
+    all_props = list(runner.property_names)
+    chosen = list(all_props) if responses is None else [str(r) for r in responses]
+    for r in chosen:
+        if r not in runner.prop_index:
+            raise KeyError(f"Отклик «{r}» не найден в проекте ({all_props}).")
+    return pd.DataFrame({r: Y[:, runner.prop_index[r]] for r in chosen})
+
+
+def correlation_matrix_factors_responses(
+    runner,
+    *,
+    method: str = "pearson",
+    include_block: bool = True,
+    responses: Optional[Sequence[str]] = None,
+    drop_empty_responses: bool = True,
+) -> CorrelationMatrixResult:
+    """Матрица корреляций (факторы × отклики) + p-values + парные n."""
+    if method not in VALID_METHODS:
+        raise ValueError(f"method должен быть из {VALID_METHODS}, дано {method!r}.")
+    df_f = _extract_factor_table(runner, include_block=include_block)
+    df_r = _extract_response_table(runner, responses=responses)
+    if drop_empty_responses:
+        keep_cols = [c for c in df_r.columns if int(np.isfinite(df_r[c]).sum()) >= 3]
+        df_r = df_r[keep_cols]
+
+    f_names = list(df_f.columns)
+    r_names = list(df_r.columns)
+    mat_r = np.full((len(f_names), len(r_names)), np.nan, dtype=float)
+    mat_p = np.full((len(f_names), len(r_names)), np.nan, dtype=float)
+    mat_n = np.zeros((len(f_names), len(r_names)), dtype=int)
+
+    for i, fn in enumerate(f_names):
+        xv = df_f[fn].to_numpy(dtype=float)
+        for j, rn in enumerate(r_names):
+            yv = df_r[rn].to_numpy(dtype=float)
+            rv, pv, nv = _pairwise_corr(xv, yv, method)
+            mat_r[i, j] = rv
+            mat_p[i, j] = pv
+            mat_n[i, j] = nv
+
+    return CorrelationMatrixResult(
+        corr=pd.DataFrame(mat_r, index=f_names, columns=r_names),
+        pvalues=pd.DataFrame(mat_p, index=f_names, columns=r_names),
+        counts=pd.DataFrame(mat_n, index=f_names, columns=r_names),
+        method=method,
+    )
+
+
+def correlation_matrix_responses(
+    runner,
+    *,
+    method: str = "pearson",
+    responses: Optional[Sequence[str]] = None,
+    drop_empty_responses: bool = True,
+) -> CorrelationMatrixResult:
+    """Симметричная матрица корреляций (отклики × отклики) + p-values + парные n."""
+    if method not in VALID_METHODS:
+        raise ValueError(f"method должен быть из {VALID_METHODS}, дано {method!r}.")
+    df_r = _extract_response_table(runner, responses=responses)
+    if drop_empty_responses:
+        keep_cols = [c for c in df_r.columns if int(np.isfinite(df_r[c]).sum()) >= 3]
+        df_r = df_r[keep_cols]
+
+    r_names = list(df_r.columns)
+    m = len(r_names)
+    mat_r = np.full((m, m), np.nan, dtype=float)
+    mat_p = np.full((m, m), np.nan, dtype=float)
+    mat_n = np.zeros((m, m), dtype=int)
+
+    for i in range(m):
+        xi = df_r[r_names[i]].to_numpy(dtype=float)
+        for j in range(i, m):
+            xj = df_r[r_names[j]].to_numpy(dtype=float)
+            if i == j:
+                n_ok = int(np.isfinite(xi).sum())
+                mat_n[i, i] = n_ok
+                if n_ok >= 3 and float(np.nanstd(xi)) > 1e-15:
+                    mat_r[i, i] = 1.0
+                    mat_p[i, i] = 0.0
+            else:
+                rv, pv, nv = _pairwise_corr(xi, xj, method)
+                mat_r[i, j] = mat_r[j, i] = rv
+                mat_p[i, j] = mat_p[j, i] = pv
+                mat_n[i, j] = mat_n[j, i] = nv
+
+    return CorrelationMatrixResult(
+        corr=pd.DataFrame(mat_r, index=r_names, columns=r_names),
+        pvalues=pd.DataFrame(mat_p, index=r_names, columns=r_names),
+        counts=pd.DataFrame(mat_n, index=r_names, columns=r_names),
+        method=method,
+    )
+
+
+def top_factors_by_first_order(
+    runner,
+    response: str,
+    *,
+    k: int = 8,
+    method: str = "pearson",
+    include_block: bool = True,
+) -> List[str]:
+    """Пресет: выбрать топ-K факторов с наибольшим |r| 1-го порядка к отклику."""
+    res = correlation_matrix_factors_responses(
+        runner, method=method, include_block=include_block,
+        responses=[response], drop_empty_responses=False)
+    col = res.corr[response].abs().dropna().sort_values(ascending=False)
+    return list(col.index[: max(1, int(k))])
+
+
+def _format_term_name(combo: Tuple[str, ...]) -> str:
+    """Форматировать мультимножество факторов в имя терма (например ``T^2 * A``)."""
+    counts: Dict[str, int] = {}
+    order: List[str] = []
+    for name in combo:
+        if name not in counts:
+            order.append(name)
+            counts[name] = 0
+        counts[name] += 1
+    parts = [f"{nm}^{counts[nm]}" if counts[nm] > 1 else nm for nm in order]
+    return " * ".join(parts)
+
+
+def higher_order_correlations(
+    runner,
+    response: str,
+    factors: Optional[Sequence[str]] = None,
+    *,
+    max_degree: int = 4,
+    method: str = "pearson",
+    center: bool = True,
+    top_k: int = 50,
+    include_block: bool = True,
+    max_terms: int = MAX_INTERACTION_TERMS,
+) -> pd.DataFrame:
+    """Корреляции термов факторов степени 1..``max_degree`` с откликом ``response``.
+
+    Для process-осей допускаются чистые и смешанные степени (``T^2``, ``T^3``,
+    ``T^4``, ``T^2 * A``); для mixture-долей и блока — кросс-произведения без
+    повторений. Возвращает DataFrame (``term, degree, r, abs_r, p_value, q_value, n``).
+    """
+    if method not in VALID_METHODS:
+        raise ValueError(f"method должен быть из {VALID_METHODS}, дано {method!r}.")
+    deg_max = int(max_degree)
+    if deg_max < 1 or deg_max > 4:
+        raise ValueError(f"max_degree должен быть в диапазоне 1..4, дано {max_degree}.")
+
+    df_f = _extract_factor_table(runner, include_block=include_block)
+    df_r = _extract_response_table(runner, responses=[response])
+    y_all = df_r[response].to_numpy(dtype=float)
+    valid = np.isfinite(y_all)
+    n_obs = int(valid.sum())
+    if n_obs < 4:
+        raise ValueError(
+            f"Для отклика «{response}» измерено {n_obs} точек (нужно ≥ 4).")
+
+    if factors is None:
+        sel = top_factors_by_first_order(
+            runner, response, k=min(8, len(df_f.columns)),
+            method=method, include_block=include_block)
+    else:
+        sel = [str(f) for f in factors]
+    if not sel:
+        raise ValueError("Не выбран ни один фактор для анализа взаимодействий.")
+    missing_f = [f for f in sel if f not in df_f.columns]
+    if missing_f:
+        raise KeyError(
+            f"Факторы не найдены в базе: {missing_f} (доступны: {list(df_f.columns)}).")
+
+    proc_set = set(runner.current_schema.process_names)
+    term_combos: List[Tuple[str, ...]] = []
+    seen_combos = set()
+    for d in range(1, deg_max + 1):
+        for combo in combinations_with_replacement(sel, d):
+            counts: Dict[str, int] = {}
+            bad = False
+            for nm in combo:
+                counts[nm] = counts.get(nm, 0) + 1
+                if counts[nm] > 1 and nm not in proc_set:
+                    bad = True
+                    break
+            if bad or combo in seen_combos:
+                continue
+            seen_combos.add(combo)
+            term_combos.append(combo)
+            if len(term_combos) > int(max_terms):
+                raise ValueError(
+                    f"Слишком много термов (> {max_terms}) для {len(sel)} "
+                    f"факторов и степени {deg_max}. Уменьшите число "
+                    f"факторов (например до 8–10) или max_degree.")
+
+    y = y_all[valid]
+    vecs: Dict[str, np.ndarray] = {}
+    for nm in sel:
+        v = df_f[nm].to_numpy(dtype=float)[valid]
+        if center:
+            sd = float(np.std(v))
+            v = (v - float(np.mean(v))) / sd if sd > 1e-15 else np.zeros_like(v)
+        vecs[nm] = v
+
+    rows: List[Dict[str, object]] = []
+    for combo in term_combos:
+        z = np.ones(n_obs, dtype=float)
+        for nm in combo:
+            z = z * vecs[nm]
+        rv, pv, nv = _pairwise_corr(z, y, method)
+        if not np.isfinite(rv):
+            continue
+        rows.append({
+            "term": _format_term_name(combo),
+            "degree": len(combo),
+            "r": rv,
+            "abs_r": abs(rv),
+            "p_value": pv,
+            "n": nv,
+        })
+
+    if not rows:
+        return pd.DataFrame(
+            columns=["term", "degree", "r", "abs_r", "p_value", "q_value", "n"])
+    df_out = pd.DataFrame(rows)
+    df_out["q_value"] = _benjamini_hochberg(df_out["p_value"].to_numpy(dtype=float))
+    df_out = df_out.sort_values(
+        by=["abs_r", "degree", "term"], ascending=[False, True, True]
+    ).reset_index(drop=True)
+    if top_k is not None and int(top_k) > 0:
+        df_out = df_out.head(int(top_k)).reset_index(drop=True)
+    return df_out[["term", "degree", "r", "abs_r", "p_value", "q_value", "n"]]
+
+
+def make_correlation_heatmap(
+    res: CorrelationMatrixResult,
+    *,
+    title: str = "Матрица корреляций",
+    alpha_mark: float = 0.05,
+):
+    """Построить интерактивную тепловую карту Plotly (r с аннотацией значимости)."""
+    import plotly.graph_objects as go
+
+    z = res.corr.to_numpy(dtype=float)
+    p = res.pvalues.to_numpy(dtype=float)
+    n = res.counts.to_numpy(dtype=int)
+    rows = list(res.corr.index)
+    cols = list(res.corr.columns)
+
+    text_mat: List[List[str]] = []
+    hover_mat: List[List[str]] = []
+    for i, rname in enumerate(rows):
+        t_row: List[str] = []
+        h_row: List[str] = []
+        for j, cname in enumerate(cols):
+            rv, pv, nv = z[i, j], p[i, j], n[i, j]
+            if np.isfinite(rv):
+                star = "*" if (np.isfinite(pv) and pv < alpha_mark) else ""
+                t_row.append(f"{rv:.2f}{star}")
+                h_row.append(
+                    f"{rname} × {cname}<br>"
+                    f"r ({res.method}) = {rv:+.3f}<br>"
+                    f"p = {pv:.3g}<br>n = {nv}"
+                )
+            else:
+                t_row.append("")
+                h_row.append(f"{rname} × {cname}<br>нет данных (n={nv})")
+        text_mat.append(t_row)
+        hover_mat.append(h_row)
+
+    fig = go.Figure(data=go.Heatmap(
+        z=z,
+        x=cols,
+        y=rows,
+        zmin=-1.0,
+        zmax=1.0,
+        colorscale="RdBu_r",
+        text=text_mat,
+        texttemplate="%{text}",
+        textfont={"size": 10},
+        hovertext=hover_mat,
+        hoverinfo="text",
+        colorbar={"title": f"r ({res.method})"},
+    ))
+    h_px = max(360, min(950, 26 * len(rows) + 150))
+    fig.update_layout(
+        title=title,
+        height=h_px,
+        margin={"l": 120, "r": 30, "t": 50, "b": 110},
+        xaxis={"tickangle": -40},
+        yaxis={"autorange": "reversed"},
+    )
+    return fig
+
+
+def make_interactions_bar_chart(
+    df: pd.DataFrame,
+    *,
+    response: str,
+    method: str = "pearson",
+    top_n: int = 25,
+):
+    """Построить горизонтальный bar-chart топ-термов взаимодействий (Plotly)."""
+    import plotly.graph_objects as go
+
+    sub = df.head(int(top_n)).iloc[::-1]
+    colors = ["#c0392b" if v >= 0 else "#2980b9" for v in sub["r"]]
+    hover = [
+        f"{row.term} (степень {int(row.degree)})<br>"
+        f"r ({method}) = {row.r:+.3f}<br>"
+        f"p = {row.p_value:.3g}, q(FDR) = {row.q_value:.3g}<br>n = {int(row.n)}"
+        for row in sub.itertuples(index=False)
+    ]
+    fig = go.Figure(data=go.Bar(
+        x=sub["r"],
+        y=sub["term"],
+        orientation="h",
+        marker_color=colors,
+        hovertext=hover,
+        hoverinfo="text",
+    ))
+    fig.update_layout(
+        title=f"Топ-{len(sub)} термов (1..4 порядок) для «{response}» ({method})",
+        xaxis={"title": f"r ({method})", "range": [-1.0, 1.0]},
+        height=max(340, 24 * len(sub) + 110),
+        margin={"l": 180, "r": 30, "t": 50, "b": 50},
+    )
+    return fig
+

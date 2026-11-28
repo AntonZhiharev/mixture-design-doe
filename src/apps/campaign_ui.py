@@ -166,6 +166,15 @@ class ManualOracle:
             raise ValueError(f"Отклик '{nm}' уже есть у оракула.")
         self.property_names.append(nm)
 
+    def remove_response(self, name: str) -> None:
+        """iter105: удалить отклик из ручного оракула (на пустой базе)."""
+        nm = str(name).strip()
+        if nm not in self.property_names:
+            raise KeyError(f"Отклика '{nm}' нет у оракула ({self.property_names}).")
+        if len(self.property_names) <= 1:
+            raise ValueError("Нельзя удалить последний отклик проекта.")
+        self.property_names = [p for p in self.property_names if p != nm]
+
     def evaluate(self, Xc) -> np.ndarray:
         Xc = np.atleast_2d(np.asarray(Xc, float))
         n, dim = Xc.shape
@@ -5273,6 +5282,71 @@ def render_seed_entry(ctrl: "cv.CampaignController", *,
         st.session_state.pop("setup_seed_df", None)
         st.session_state.pop("setup_seed_df_sig", None)
 
+    # iter105: импорт откликов из Excel (.xlsx) — лист «Отклики» (или плоский).
+    # Чистая логика в excel_import.py; здесь только загрузка, предпросмотр
+    # маппинга и явная кнопка «Применить в таблицу» (A0.6 — ничего не фиксирует
+    # автоматически: значения ложатся в редактор, фиксирует кнопка ниже).
+    with st.expander("📥 Загрузить отклики из Excel (.xlsx)"):
+        st.caption(
+            "Загрузите заполненный файл лаборатории (лист «Отклики» или "
+            "плоский лист со столбцом «№ опыта»). Строки автоматически "
+            "выровняются по номерам опытов текущего плана; простые формулы "
+            "вида «=a/b» вычисляются безопасно.")
+        up_xlsx = st.file_uploader(
+            "Файл откликов (.xlsx)", type=["xlsx"], key="setup_seed_xlsx")
+        if up_xlsx is not None:
+            from . import excel_import as exi
+            xlsx_bytes = up_xlsx.getvalue()
+            try:
+                sheets = exi.list_excel_sheets(xlsx_bytes)
+                def_idx = (sheets.index(exi.DEFAULT_RESPONSE_SHEET)
+                           if exi.DEFAULT_RESPONSE_SHEET in sheets else 0)
+                sh_pick = st.selectbox(
+                    "Лист книги", sheets, index=def_idx,
+                    key="setup_seed_xlsx_sheet")
+                def_reason = st.text_input(
+                    "Причина по умолчанию для пустых ячеек / маркеров «n»",
+                    value=exi.DEFAULT_MISSING_REASON,
+                    key="setup_seed_xlsx_reason")
+                exp_nums = list(experiment_index(len(runner.points), len(Xs)))
+                cov_names_imp = list(getattr(runner, "covariate_names", []) or [])
+                imp_res = exi.import_responses_from_excel(
+                    xlsx_bytes, props,
+                    expected_exp_numbers=exp_nums,
+                    covariate_names=cov_names_imp,
+                    sheet_name=sh_pick,
+                    default_policy=exi.ColumnPolicy(
+                        missing_reason=def_reason.strip()
+                        or exi.DEFAULT_MISSING_REASON),
+                )
+                st.dataframe(
+                    pd.DataFrame(exi.import_preview_rows(imp_res)),
+                    width="stretch", hide_index=True)
+                if imp_res.unmatched_headers:
+                    st.info(
+                        "Колонки Excel вне схемы проекта (пропущены): "
+                        + ", ".join(imp_res.unmatched_headers))
+                if imp_res.missing_in_excel:
+                    st.info(
+                        "Отклики проекта без столбца в Excel (будут MISSING): "
+                        + ", ".join(imp_res.missing_in_excel))
+                for w_txt in imp_res.warnings:
+                    st.warning(w_txt)
+                if st.button("📥 Применить импорт в таблицу откликов",
+                             key="setup_seed_xlsx_apply"):
+                    st.session_state["setup_seed_Y"] = imp_res.Y
+                    st.session_state["setup_seed_import_reasons"] = [
+                        exi.format_missing_reasons_cell(r)
+                        for r in imp_res.missing_reasons
+                    ]
+                    st.session_state["setup_seed_import_covs"] = imp_res.covariates
+                    st.session_state.pop("setup_seed_editor", None)
+                    st.session_state.pop("setup_seed_df", None)
+                    st.session_state.pop("setup_seed_df_sig", None)
+                    st.rerun()
+            except (ValueError, KeyError, OSError) as exc:
+                st.error(f"Ошибка чтения Excel: {exc}")
+
     # Замечание 7: размер ПРОБЫ (партии) — добавляет столбцы расхода сырья
     # {компонент} (кг) = доля·batch, чтобы понимать, сколько взвесить на опыт.
     mix_names = list(runner.current_schema.mixture_names)
@@ -5316,8 +5390,23 @@ def render_seed_entry(ctrl: "cv.CampaignController", *,
            tuple(getattr(runner, "covariate_names", []) or []))
     if (st.session_state.get("setup_seed_df_sig") != sig
             or "setup_seed_df" not in st.session_state):
-        st.session_state["setup_seed_df"] = seed_design_dataframe(
-            runner, Xs, Ys, batch_kg=batch_kg)
+        df_new = seed_design_dataframe(runner, Xs, Ys, batch_kg=batch_kg)
+        # iter105: если Y пришли из импорта Excel — влить причины пропусков и
+        # ковариаты в свежесобранный DataFrame редактора.
+        imp_reasons = st.session_state.pop("setup_seed_import_reasons", None)
+        if imp_reasons and len(imp_reasons) == len(df_new) \
+                and MISSING_REASON_COL in df_new.columns:
+            df_new[MISSING_REASON_COL] = list(imp_reasons)
+        imp_covs = st.session_state.pop("setup_seed_import_covs", None)
+        if imp_covs and len(imp_covs) == len(df_new):
+            for cn in (getattr(runner, "covariate_names", []) or []):
+                col_c = f"{cn} (ковариата)"
+                if col_c in df_new.columns:
+                    df_new[col_c] = [
+                        (float(row[cn]) if row and cn in row else np.nan)
+                        for row in imp_covs
+                    ]
+        st.session_state["setup_seed_df"] = df_new
         st.session_state["setup_seed_df_sig"] = sig
         # Пересборка входа → чистим состояние виджета (мы выше редактора по
         # коду, он ещё не создан в этом прогоне — ключ чистить безопасно).
@@ -6673,16 +6762,24 @@ def render_screening_analysis(ctrl: "cv.CampaignController") -> None:
             st.dataframe(mat, width="stretch")
 
         # --- детальный разбор одного свойства ---
-        st.markdown("**🔬 Разбор свойства (квадратичная модель Шеффе по "
-                    "составу)**")
-        prop = st.selectbox("Свойство", props, key="camp_m3_prop")
+        st.markdown("**🔬 Разбор свойства (модель Шеффе / линейная модель)**")
+        rc1, rc2 = st.columns([2, 1])
+        prop = rc1.selectbox("Свойство", props, key="camp_m3_prop")
+        m3_model = rc2.selectbox(
+            "Модель", ["auto", "linear", "quadratic", "linear + процесс + блок"],
+            key="camp_m3_model",
+            help="auto: квадратичная Шеффе при n > p, иначе линейная. "
+                 "«linear + процесс + блок» включает процесс-оси и партии.")
         if st.button("🔬 Разобрать свойство (модель + ANOVA + важность)",
                      key="camp_m3_fit_btn"):
-            with st.spinner(f"Подгонка модели Шеффе и оценка важности для "
-                            f"«{prop}»…"):
+            with st.spinner(f"Подгонка модели и оценка важности для «{prop}»…"):
                 try:
-                    st.session_state["camp_m3_report"] = csx.screening_report(
-                        runner, prop, n_restarts=4, seed=0)
+                    if m3_model == "linear + процесс + блок":
+                        st.session_state["camp_m3_report"] = csx.linear_full_screening(
+                            runner, prop, include_process=True, include_block=True)
+                    else:
+                        st.session_state["camp_m3_report"] = csx.screening_report(
+                            runner, prop, model=m3_model, n_restarts=4, seed=0)
                 except (ValueError, KeyError, RuntimeError) as exc:
                     st.session_state.pop("camp_m3_report", None)
                     st.error(f"Не удалось разобрать свойство: {exc}")
@@ -6695,27 +6792,143 @@ def render_screening_analysis(ctrl: "cv.CampaignController") -> None:
             mc[1].metric("adj-R²",
                          f"{adj:.3f}" if isinstance(adj, (int, float)) else "—")
             mc[2].metric("RMSE", f"{s['rmse']:.3g}")
-            mc[3].metric("q_eff", rep["q_eff"])
+            mc[3].metric("q_eff" if "q_eff" in rep else "df_resid",
+                         rep.get("q_eff", s.get("df_resid", "—")))
             if s.get("underdetermined"):
                 st.warning("Опытов меньше, чем коэффициентов модели (n < p): "
-                           "R² в этом случае вводит в заблуждение — добавьте "
-                           "опыты (§17.4).")
-            st.caption(f"Свойство «{rep['property']}» — коэффициенты Шеффе "
-                       f"(только состав, {rep['model']}):")
+                           "R² в этом случае вводит в заблуждение — переключите "
+                           "модель на «linear» или «linear + процесс + блок».")
+            st.caption(f"Свойство «{rep['property']}» — коэффициенты ({rep['model']}):")
             st.dataframe(pd.DataFrame(rep["coefficients"]),
                          width="stretch", hide_index=True)
-            st.caption("ANOVA (значимость регрессии в целом, F-тест):")
-            st.dataframe(pd.DataFrame(rep["anova"]),
-                         width="stretch", hide_index=True)
-            rank = pd.DataFrame(rep["component_ranking"])
-            if not rank.empty and "importance" in rank.columns:
-                st.caption("Важность компонентов (0…1):")
-                st.bar_chart(rank.set_index("component")["importance"])
+            if "anova" in rep:
+                st.caption("ANOVA (значимость регрессии в целом, F-тест):")
+                st.dataframe(pd.DataFrame(rep["anova"]),
+                             width="stretch", hide_index=True)
+            if "component_ranking" in rep:
+                rank = pd.DataFrame(rep["component_ranking"])
+                if not rank.empty and "importance" in rank.columns:
+                    st.caption("Важность компонентов (0…1):")
+                    st.bar_chart(rank.set_index("component")["importance"])
             st.caption(f"Значимых термов (p < {rep['alpha']}): "
                        f"{rep['n_significant']}.")
             if rep["n_significant"]:
                 st.dataframe(pd.DataFrame(rep["significant_terms"]),
                              width="stretch", hide_index=True)
+
+    _render_correlation_analysis(runner)
+
+
+def _render_correlation_analysis(runner) -> None:
+    """iter107: интерактивные матрицы корреляций и взаимодействия 1..4 порядка."""
+    from . import campaign_viz as cviz
+
+    if getattr(runner, "X", None) is None or len(runner.X) < 3:
+        return
+
+    with st.expander("🔥 Матрицы корреляций и взаимодействия 1..4 порядка",
+                     expanded=True):
+        c1, c2 = st.columns([1, 1])
+        method = c1.radio(
+            "Метод корреляции", ["pearson", "spearman"],
+            format_func=lambda m: (
+                "Пирсон (линейная)" if m == "pearson" else "Спирмен (ранговая)"),
+            horizontal=True, key="camp_corr_method")
+        inc_block = c2.checkbox(
+            "Включать «Блок» в матрицу факторов", value=True,
+            key="camp_corr_inc_block")
+
+        try:
+            res_fr = cviz.correlation_matrix_factors_responses(
+                runner, method=method, include_block=inc_block)
+            if not res_fr.corr.empty:
+                fig_fr = cviz.make_correlation_heatmap(
+                    res_fr,
+                    title=f"Корреляции: факторы × отклики ({method}; * p < 0.05)")
+                st.plotly_chart(fig_fr, width="stretch")
+        except (ValueError, KeyError) as exc:
+            st.warning(f"Матрица факторы × отклики недоступна: {exc}")
+
+        try:
+            res_rr = cviz.correlation_matrix_responses(runner, method=method)
+            if len(res_rr.corr.columns) >= 2:
+                fig_rr = cviz.make_correlation_heatmap(
+                    res_rr,
+                    title=f"Корреляции: отклики × отклики ({method}; * p < 0.05)")
+                st.plotly_chart(fig_rr, width="stretch")
+        except (ValueError, KeyError) as exc:
+            st.warning(f"Матрица отклики × отклики недоступна: {exc}")
+
+        st.markdown("**🧩 Взаимодействия и нелинейности 1..4 порядка для отклика**")
+        measured_props = [
+            p for p in runner.property_names
+            if int(np.isfinite(runner.Y[:, runner.prop_index[p]]).sum()) >= 4
+        ]
+        if not measured_props:
+            st.caption("Нет откликов с ≥ 4 измерениями для анализа взаимодействий.")
+            return
+
+        ic1, ic2, ic3 = st.columns([2, 1, 1])
+        resp_pick = ic1.selectbox("Отклик", measured_props, key="camp_inter_resp")
+        max_deg = ic2.slider(
+            "Макс. порядок", min_value=1, max_value=4, value=3, step=1,
+            key="camp_inter_deg")
+        preset_k = ic3.number_input(
+            "Топ-K факторов (пресет)", min_value=2, max_value=12, value=8,
+            step=1, key="camp_inter_topk")
+
+        all_factors = list(cviz._extract_factor_table(
+            runner, include_block=inc_block).columns)
+        default_facs = cviz.top_factors_by_first_order(
+            runner, resp_pick, k=int(preset_k), method=method,
+            include_block=inc_block)
+        chosen_facs = st.multiselect(
+            "Факторы (по умолчанию топ-K по 1-му порядку; ≤ 10 для 4-го порядка)",
+            options=all_factors,
+            default=[f for f in default_facs if f in all_factors],
+            key=f"camp_inter_facs_{resp_pick}_{int(preset_k)}",
+        )
+        st.caption(
+            "⚠️ Множественное тестирование: при большом числе комбинаций "
+            "высокие корреляции возникают случайно. Ориентируйтесь на "
+            "q-value (FDR Беньямини–Хохберга), а не только на сырой p-value.")
+        if chosen_facs:
+            try:
+                df_int = cviz.higher_order_correlations(
+                    runner, resp_pick, factors=chosen_facs,
+                    max_degree=int(max_deg), method=method,
+                    include_block=inc_block, top_k=50)
+                if not df_int.empty:
+                    fig_bar = cviz.make_interactions_bar_chart(
+                        df_int, response=resp_pick, method=method, top_n=25)
+                    st.plotly_chart(fig_bar, width="stretch")
+                    st.dataframe(df_int, width="stretch", hide_index=True)
+                else:
+                    st.caption("Нет невырожденных термов для выбранных факторов.")
+            except (ValueError, KeyError) as exc:
+                st.warning(str(exc))
+
+    if hasattr(runner, "block_effects_report"):
+        brep = [r for r in runner.block_effects_report() if r["n_blocks"] >= 2]
+        if brep:
+            with st.expander("🧱 Блок-эффекты в GP-суррогатах (по партиям)"):
+                st.caption(
+                    "Оценённые аддитивные сдвиги партий (sum-to-zero) и F-тест "
+                    "их значимости. Прогноз моделей по умолчанию очищен от сдвига "
+                    "конкретного оператора/партии.")
+                bdf = pd.DataFrame([
+                    {
+                        "свойство": r["property"],
+                        "n": r["n_train"],
+                        "блоков": r["n_blocks"],
+                        "размах сдвига": round(r["effect_span"], 4),
+                        "F": (round(r["f_stat"], 2) if r["f_stat"] is not None else None),
+                        "p-value": (round(r["p_value"], 5) if r["p_value"] is not None else None),
+                        "значим (p<0.05)": r["significant_005"],
+                    }
+                    for r in brep
+                ])
+                st.dataframe(bdf, width="stretch", hide_index=True)
 
 
 def _tab_row(keys: Sequence[str], labels: Mapping[str, str], current: str, *,

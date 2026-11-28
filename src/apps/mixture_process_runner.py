@@ -572,6 +572,95 @@ class MixtureProcessRunner:
         return {"response": nm, "P": len(self.property_names),
                 "n_backfilled": len(self.points), "reason": why}
 
+    def remove_response(self, name: str) -> Dict[str, Any]:
+        """iter105: удалить отклик из измерительного контура НА ПУСТОЙ БАЗЕ.
+
+        На непустой базе (``len(self.points) > 0``) — явный отказ (И-1:
+        измеренная история не урезается). Также проверяет:
+          * отклик присутствует в ``property_names`` (иначе ``KeyError``);
+          * нельзя удалить последний оставшийся отклик;
+          * нельзя удалить ``rho_property`` при включённой экономике проекта;
+          * нельзя удалить отклик, используемый в целях/ценовой ноге/шанс-
+            ограничениях существующей ветки;
+          * оракул обязан реализовывать ``remove_response(name)``.
+
+        При удалении очищает ссылки на отклик в ``_training_scope``,
+        ``_project_gate``, ``_branch_gate`` и ``full_schema.responses``
+        (синхронизацию ``current_schema``/``schema_history`` делает фасад
+        :meth:`CampaignController.remove_response`, а сам раннер синхронизирует
+        ``full_schema`` и ``current_schema.responses``, если фасад не вызывался).
+        """
+        nm = str(name).strip()
+        if not nm:
+            raise ValueError("remove_response: имя отклика пустое.")
+        if nm not in self.property_names:
+            raise KeyError(
+                f"Отклик '{nm}' не среди свойств проекта "
+                f"({list(self.property_names)}).")
+        if len(self.points) > 0:
+            raise ValueError(
+                f"Нельзя удалить отклик '{nm}' при непустой базе "
+                f"({len(self.points)} точек): история измерений не урезается "
+                f"(инвариант И-1). Удаление отклика допустимо только до "
+                f"фиксации первых опытов.")
+        if len(self.property_names) <= 1:
+            raise ValueError(
+                f"Нельзя удалить последний отклик проекта '{nm}': нужен хотя "
+                f"бы один отклик.")
+        if (bool(getattr(self, "economics_enabled", False))
+                and str(getattr(self, "rho_property", "") or "") == nm):
+            raise ValueError(
+                f"Нельзя удалить отклик '{nm}': он задан как отклик плотности "
+                f"(rho_property) при включённой экономике проекта. Сначала "
+                f"смените rho_property или выключите экономику.")
+        for bid, br in (self.branches or {}).items():
+            if nm in (getattr(br, "goal", None) or {}):
+                raise ValueError(
+                    f"Нельзя удалить отклик '{nm}': он входит в цели ветки "
+                    f"'{bid}'.")
+            cost_cfg = (self._branch_cost or {}).get(bid)
+            if cost_cfg and cost_cfg.get("rho_property") == nm:
+                raise ValueError(
+                    f"Нельзя удалить отклик '{nm}': он используется как "
+                    f"rho_property ценовой ноги ветки '{bid}'.")
+            if nm in ((self._branch_chance or {}).get(bid) or {}):
+                raise ValueError(
+                    f"Нельзя удалить отклик '{nm}': он используется в "
+                    f"вероятностном ограничении ветки '{bid}'.")
+        hook = getattr(self.oracle, "remove_response", None)
+        if not callable(hook):
+            raise ValueError(
+                f"Оракул проекта ({type(self.oracle).__name__}) не поддерживает "
+                f"удаление откликов (remove_response).")
+        hook(nm)
+        if nm in list(getattr(self.oracle, "property_names", [])):
+            raise RuntimeError(
+                f"Оракул не удалил отклик '{nm}' из property_names — "
+                f"контракт remove_response нарушен.")
+
+        self.property_names = [p for p in self.property_names if p != nm]
+        self.prop_index = {n: i for i, n in enumerate(self.property_names)}
+        self.surrogates.pop(nm, None)
+        if hasattr(self, "_surrogate_n_train"):
+            self._surrogate_n_train.pop(nm, None)
+        self._training_scope.pop(nm, None)
+        if self._project_gate and self._project_gate.get("response") == nm:
+            self._project_gate = None
+        for bid in list(self._branch_gate.keys()):
+            if (self._branch_gate.get(bid) or {}).get("response") == nm:
+                self._branch_gate.pop(bid, None)
+        if any(r.name == nm for r in self.full_schema.responses):
+            self.full_schema = ProjectSchema(
+                version=self.full_schema.version,
+                blocks=self.full_schema.blocks,
+                responses=tuple(r for r in self.full_schema.responses
+                                if r.name != nm),
+                model=self.full_schema.model,
+                migration=dict(self.full_schema.migration),
+                change_log=self.full_schema.change_log)
+        return {"removed": nm, "P": len(self.property_names),
+                "property_names": list(self.property_names)}
+
     def begin_phase(self, mixture_free: Sequence[str],
                     process_free: Sequence[str] = ()
                     ) -> "MixtureProcessRunner":
@@ -1212,13 +1301,16 @@ class MixtureProcessRunner:
         self.surrogates = {}
         self._surrogate_n_train: Dict[str, int] = {}
         hist: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+        hist_blocks: Optional[np.ndarray] = None
+        act_blocks = np.asarray(self.point_blocks(), dtype=int)
         for i, name in enumerate(self.property_names):
             if self.training_scope(name) == SCOPE_HISTORY:
                 if hist is None:            # лениво: история нужна не всегда
                     hist = self._history_arrays()
-                Xtr, col = hist[0], hist[1][:, i]
+                    hist_blocks = np.asarray(self._history_blocks(), dtype=int)
+                Xtr, col, btr = hist[0], hist[1][:, i], hist_blocks
             else:
-                Xtr, col = self.X, self.Y[:, i]
+                Xtr, col, btr = self.X, self.Y[:, i], act_blocks
             mask = np.isfinite(col)
             n_meas = int(mask.sum())
             self._surrogate_n_train[name] = n_meas
@@ -1226,7 +1318,45 @@ class MixtureProcessRunner:
                 continue
             gp = GPExpert(mean_model=self.gp_mean_model, kernel=self.gp_kernel,
                           seed=self.seed, n_restarts=self.n_restarts)
-            self.surrogates[name] = gp.fit(Xtr[mask], col[mask])
+            blk_arg = btr[mask] if btr is not None and len(btr) == len(col) else None
+            self.surrogates[name] = gp.fit(Xtr[mask], col[mask], blocks=blk_arg)
+
+    def _history_blocks(self) -> List[int]:
+        """iter106: метки блоков ВСЕЙ истории в порядке :meth:`_history_arrays`."""
+        return [int(p.origin_tag.get("block", 1))
+                for p in self._migrated_points(include_outside=True)]
+
+    def block_effects_report(self) -> List[Dict[str, Any]]:
+        """iter106: read-only диагностика блок-эффектов по всем обученным свойствам.
+
+        Возвращает список словарей по свойствам в порядке ``property_names``:
+        ``property, n_train, n_blocks, block_effects, effect_span, f_stat,
+        p_value, significant_005``.
+        """
+        rows: List[Dict[str, Any]] = []
+        for name in self.property_names:
+            gp = self.surrogates.get(name)
+            if gp is None:
+                continue
+            eff = dict(getattr(gp, "block_effects_", {}) or {})
+            st_d = getattr(gp, "block_stats_", None)
+            pval = (float(st_d["p_value"]) if st_d is not None
+                    and np.isfinite(st_d.get("p_value", np.nan)) else None)
+            fstat = (float(st_d["f_stat"]) if st_d is not None
+                     and np.isfinite(st_d.get("f_stat", np.nan)) else None)
+            span = (float(st_d["effect_span"]) if st_d is not None
+                    else 0.0)
+            rows.append({
+                "property": name,
+                "n_train": int(self._surrogate_n_train.get(name, 0)),
+                "n_blocks": int(len(eff)) if eff else 1,
+                "block_effects": eff,
+                "effect_span": span,
+                "f_stat": fstat,
+                "p_value": pval,
+                "significant_005": (bool(pval < 0.05) if pval is not None else False),
+            })
+        return rows
 
     def _history_arrays(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """iter104: ``(X, Y, inside)`` ВСЕЙ истории в координатах текущей
@@ -1375,13 +1505,17 @@ class MixtureProcessRunner:
             out["note"] = (f"измеренных точек «{response}» вне области нет — "
                            f"области обучения совпадают.")
             return out
+        act_blocks = np.asarray(self.point_blocks(), dtype=int)
+        hist_blocks = np.asarray(self._history_blocks(), dtype=int)
         gp_a = GPExpert(mean_model=self.gp_mean_model, kernel=self.gp_kernel,
                         seed=self.seed, n_restarts=self.n_restarts
-                        ).fit(self.X[act_mask], self.Y[act_mask, i])
+                        ).fit(self.X[act_mask], self.Y[act_mask, i],
+                              blocks=act_blocks[act_mask])
         lp_a, e2_a = gp_a.loo_scores()
         gp_h = GPExpert(mean_model=self.gp_mean_model, kernel=self.gp_kernel,
                         seed=self.seed, n_restarts=self.n_restarts
-                        ).fit(hist_X[hist_mask], hist_Y[hist_mask, i])
+                        ).fit(hist_X[hist_mask], hist_Y[hist_mask, i],
+                              blocks=hist_blocks[hist_mask])
         # LOO исторической модели — только по точкам ВНУТРИ области
         lp_h, e2_h = gp_h.loo_scores(np.flatnonzero(inside[hist_mask]))
         out["active"] = {"loo_logp": float(lp_a.mean()),

@@ -59,6 +59,8 @@ _SETUP_DRAFT_FILE = "setup_draft.json"
 _SETUP_DRAFT_SKIP = frozenset({
     "setup_seed_X", "setup_seed_Y", "setup_seed_df", "setup_seed_df_sig",
     "setup_seed_proc_bounds",
+    "setup_seed_import_reasons", "setup_seed_import_covs",
+    "setup_seed_xlsx_sheet", "setup_seed_xlsx_reason",
     "setup_phr_spec_obj", "setup_phr_tree",
     # iter81: кэш preflight стартового плана — состояние ПРОГОНА. Сам объект
     # не сериализуется, а текст ошибки без объекта показывал бы на экране
@@ -89,6 +91,8 @@ SETUP_UNSETTABLE_KEYS = frozenset({
     "setup_phr_clear",
     # iter104: кнопки проектного гейта измеримости (блок добора области)
     "setup_gate_set", "setup_gate_clear",
+    # iter105: импорт откликов из Excel (.xlsx) в render_seed_entry
+    "setup_seed_xlsx", "setup_seed_xlsx_apply",
 })
 
 #: Те же неприсваиваемые виджеты с ДИНАМИЧЕСКИМ хвостом ключа (uid узла спеки,

@@ -1465,6 +1465,25 @@ class CampaignController:
         self._undo.clear()
         return new
 
+    def remove_response(self, name: str) -> Any:
+        """iter105: удалить ОТКЛИК из проекта на ПУСТОЙ базе (v+1).
+
+        Синхронно обновляет измерительный контур (``runner.remove_response`` →
+        оракул, ``property_names``, ``prop_index``, ``full_schema``,
+        ``_training_scope``, ``_project_gate``, ``_branch_gate``) и схему
+        (``evolve_schema(remove_responses=[name])``). На непустой базе —
+        явный отказ (И-1).
+        """
+        r = self.runner
+        nm = str(name).strip()
+        r.remove_response(nm)
+        new = evolve_schema(r.current_schema, remove_responses=[nm])
+        r.schema_history.add(new)
+        r.current_schema = new
+        r.current_schema_version = int(new.version)
+        self._undo.clear()
+        return new
+
     def deactivate_variable(self, var: str, *, value: float = 0.0,
                             **kw) -> Any:
         """iter94: ВЫКЛЮЧИТЬ переменную из поиска, не удаляя её из схемы.

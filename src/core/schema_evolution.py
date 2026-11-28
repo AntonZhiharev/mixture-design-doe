@@ -88,6 +88,7 @@ def evolve_schema(old: ProjectSchema, *,
                   add_process: Optional[Sequence[Tuple[str, float, float]]] = None,
                   add_mixture: Optional[Sequence[Tuple[str, float, float]]] = None,
                   add_responses: Sequence[ResponseSpec] = (),
+                  remove_responses: Sequence[str] = (),
                   model=None,
                   migration: Optional[Dict[str, Dict[str, Any]]] = None,
                   relax_bounds: Optional[Dict[str, Tuple[float, float]]] = None
@@ -171,6 +172,11 @@ def evolve_schema(old: ProjectSchema, *,
         blocks = [new_mb if b.is_mixture else b for b in blocks]
 
     responses = list(old.responses) + list(add_responses)
+    if remove_responses:
+        rem = {str(r).strip() for r in remove_responses if str(r).strip()}
+        responses = [r for r in responses if r.name not in rem]
+        change_log.extend({"remove_response": nm} for nm in remove_responses
+                          if str(nm).strip())
     mig = dict(old.migration)
     if migration:
         mig.update(migration)

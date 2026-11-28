@@ -38,8 +38,14 @@ from ..core.schema import ModelSpec, ProjectSchema, VariableBlock, is_missing
 from ..core.simplex import parts_ranges_to_fraction_bounds
 from ..optimize.desirability import (ChanceConstraint, DesirabilitySpec,
                                      hard_threshold_spec)
-from ..apps.mixture_process_runner import (MixtureProcessRunner, SCOPE_ACTIVE,
-                                           SCOPE_HISTORY)
+from ..apps.mixture_process_runner import (
+    EXCLUDED_RESPONSES_TAG,
+    MATERIAL_LOTS_TAG,
+    MixtureProcessRunner,
+    POINT_NOTE_TAG,
+    SCOPE_ACTIVE,
+    SCOPE_HISTORY,
+)
 
 from ..apps import campaign as cv
 from ..apps import campaign_screening as csx
@@ -794,6 +800,144 @@ def missing_reason_rows_from_editor(edited, props: Sequence[str],
             reasons.setdefault(p, txt)
         out.append(reasons)
     return out
+
+
+def excluded_report_dataframe(runner) -> pd.DataFrame:
+    """iter112: мягко исключённые выбросы базы одной таблицей (чистая)."""
+    cols = ["№ опыта", "источник", "отклик", "сырое значение", "причина"]
+    rep = (runner.excluded_responses_report()
+           if hasattr(runner, "excluded_responses_report") else [])
+    rows = [{
+        "№ опыта": int(r["point_index"]) + 1,
+        "источник": origin_label(runner, r.get("origin", "seed")),
+        "отклик": r["response"],
+        "сырое значение": (round(float(r["raw_value"]), 4)
+                           if r.get("raw_value") is not None else np.nan),
+        "причина": r.get("reason", ""),
+    } for r in rep]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def point_notes_dataframe(runner) -> pd.DataFrame:
+    """iter112: паспорт точек — заметки оператора и снимок лотов сырья (чистая)."""
+    cols = ["№ опыта", "источник", "заметка", "лоты сырья"]
+    rows: List[Dict[str, Any]] = []
+    for i, pt in enumerate(getattr(runner, "points", []) or []):
+        tag = getattr(pt, "origin_tag", None) or {}
+        og = tag.get("origin", "seed")
+        note = str(tag.get(POINT_NOTE_TAG, "") or "")
+        lots = tag.get(MATERIAL_LOTS_TAG) or {}
+        lots_txt = (", ".join(f"{k}={v}" for k, v in sorted(lots.items()))
+                    if isinstance(lots, Mapping) and lots else "")
+        rows.append({
+            "№ опыта": i + 1,
+            "источник": origin_label(runner, og),
+            "заметка": note,
+            "лоты сырья": lots_txt,
+        })
+    return pd.DataFrame(rows, columns=cols)
+
+
+def branch_region_dataframe(runner, branch_id: str) -> pd.DataFrame:
+    """iter112: таблица per-branch субобласти ``region_bounds`` в физике (чистая)."""
+    cols = ["переменная", "проект [min; max]", "ветка [min; max]"]
+    br = runner.branches[branch_id]
+    rb = br.region_bounds or {}
+    if not rb:
+        return pd.DataFrame(columns=cols)
+    proj_map: Dict[str, Tuple[float, float]] = {}
+    for blk in runner.current_schema.blocks:
+        for nm, lo, hi in zip(blk.names, blk.lower, blk.upper):
+            proj_map[nm] = (float(lo), float(hi))
+    rows = []
+    for var, (blo, bhi) in rb.items():
+        plo, phi = proj_map.get(var, (np.nan, np.nan))
+        rows.append({
+            "переменная": var,
+            "проект [min; max]": (f"[{plo:g}; {phi:g}]"
+                                  if np.isfinite(plo) else "—"),
+            "ветка [min; max]": f"[{float(blo):g}; {float(bhi):g}]",
+        })
+    return pd.DataFrame(rows, columns=cols)
+
+
+def branch_meta_caption(runner, branch_id: str) -> str:
+    """iter112: подпись карточки продукта ветки (описание, теги, субобласть)."""
+    br = runner.branches[branch_id]
+    parts: List[str] = []
+    if getattr(br, "description", ""):
+        parts.append(f"Описание: {br.description}")
+    tags = list(getattr(br, "tags", []) or [])
+    if tags:
+        parts.append("Теги: " + ", ".join(f"`{t}`" for t in tags))
+    rb = getattr(br, "region_bounds", None) or {}
+    if rb:
+        rb_txt = ", ".join(f"{k}∈[{v[0]:g}; {v[1]:g}]" for k, v in rb.items())
+        parts.append(f"Субобласть ветки: {rb_txt}")
+    else:
+        parts.append("Субобласть ветки: вся область проекта")
+    return " · ".join(parts)
+
+
+#: iter112: подписи видов Output Warping (Блок 4 / iter111)
+TRANSFORM_KIND_LABELS: Dict[str, str] = {
+    "none": "none (без трансформации)",
+    "log": "log (положительный отклик / тяжёлый хвост)",
+    "yeo_johnson": "yeo_johnson (автоподбор λ ∈ [0, 2])",
+    "logit": "logit (ограниченная шкала [lo, hi])",
+}
+
+
+def format_transform_spec(cfg: Mapping[str, Any]) -> str:
+    """iter112: человекочитаемая подпись конфигурации ``y_transform``."""
+    kind = str((cfg or {}).get("kind", "none"))
+    if kind == "logit":
+        lo = cfg.get("lo")
+        hi = cfg.get("hi")
+        eps = cfg.get("eps")
+        tail = f", eps={eps:g}" if eps is not None else ""
+        return f"logit([{lo:g}; {hi:g}]{tail})"
+    if kind == "log" and cfg.get("shift") is not None:
+        return f"log(shift={float(cfg['shift']):g})"
+    if kind == "yeo_johnson" and cfg.get("lmbda") is not None:
+        return f"yeo_johnson(λ={float(cfg['lmbda']):g})"
+    return kind
+
+
+def response_transforms_dataframe(runner) -> pd.DataFrame:
+    """iter112: сводная таблица активных трансформаций откликов (read-only)."""
+    cols = ["отклик", "трансформация"]
+    tmap = (runner.response_transforms()
+            if hasattr(runner, "response_transforms") else {})
+    rows = [{"отклик": k, "трансформация": format_transform_spec(v)}
+            for k, v in tmap.items()]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def transform_comparison_dataframe(rows: Sequence[Mapping[str, Any]]) -> pd.DataFrame:
+    """iter112: форматировать результат ``compare_response_transforms`` для UI."""
+    cols = ["трансформация", "n", "R² (CV)", "RMSE (CV)", "NLPD", "cov95", "покрытие"]
+    out: List[Dict[str, Any]] = []
+    for r in rows or []:
+        k = str(r.get("y_transform", "none"))
+        p = dict(r.get("y_transform_params") or {})
+        label = format_transform_spec({"kind": k, **p})
+        cov95 = r.get("cov95")
+        out.append({
+            "трансформация": label,
+            "n": int(r.get("n", 0)),
+            "R² (CV)": (round(float(r["r2"]), 4)
+                        if r.get("r2") is not None and np.isfinite(r["r2"]) else np.nan),
+            "RMSE (CV)": (round(float(r["rmse"]), 4)
+                          if r.get("rmse") is not None and np.isfinite(r["rmse"]) else np.nan),
+            "NLPD": (round(float(r["nlpd"]), 4)
+                     if r.get("nlpd") is not None and np.isfinite(r["nlpd"]) else np.nan),
+            "cov95": (round(float(cov95), 3)
+                      if cov95 is not None and np.isfinite(cov95) else np.nan),
+            "покрытие": ("ok" if cov95 is not None and np.isfinite(cov95)
+                         and 0.85 <= float(cov95) <= 0.99 else "—"),
+        })
+    return pd.DataFrame(out, columns=cols)
 
 
 def missing_report_dataframe(runner) -> pd.DataFrame:
@@ -6139,6 +6283,99 @@ def render_branch_creation(ctrl: "cv.CampaignController") -> None:
                 st.error(str(exc))
 
 
+def _render_branch_card_and_region(ctrl: "cv.CampaignController", bsel: str) -> None:
+    """iter112 (Блок 3 / iter110): карточка продукта ветки и per-branch субобласть."""
+    runner = ctrl.runner
+    br = runner.branches[bsel]
+    rb_cur: Dict[str, Tuple[float, float]] = dict(br.region_bounds or {})
+    n_rb = len(rb_cur)
+    title = (f"🏷 Карточка продукта и субобласть ветки ({n_rb} огр.)"
+             if n_rb else "🏷 Карточка продукта и субобласть ветки")
+    with st.expander(title):
+        st.markdown("**Карточка продукта**")
+        m1, m2 = st.columns([1.2, 2.0])
+        new_name = m1.text_input(
+            "Название ветки", value=str(br.name), key=f"camp_br_name_{bsel}")
+        new_tags_txt = m2.text_input(
+            "Теги (через запятую)",
+            value=", ".join(list(br.tags or [])),
+            placeholder="профиль, фасад, экструзия",
+            key=f"camp_br_tags_{bsel}")
+        new_desc = st.text_area(
+            "Описание продукта / требования",
+            value=str(br.description or ""),
+            height=70,
+            key=f"camp_br_desc_{bsel}")
+        if st.button("💾 Сохранить карточку ветки", key=f"camp_br_meta_save_{bsel}"):
+            try:
+                tags_list = [t.strip() for t in new_tags_txt.replace(";", ",").split(",")
+                             if t.strip()]
+                ctrl.update_branch_meta(
+                    bsel, name=new_name, description=new_desc, tags=tags_list)
+                _flash(f"Карточка ветки «{new_name}» (`{bsel}`) обновлена.")
+                st.rerun()
+            except (ValueError, KeyError) as exc:
+                st.error(str(exc))
+
+        st.markdown("**📐 Субобласть ветки (`region_bounds`, в физике)**")
+        st.caption(
+            "Локальные границы поиска ТОЛЬКО для этой ветки (другие ветки и "
+            "область проекта не затрагиваются). Действует при предложении точек, "
+            "поиске x* и re-score; обратимо через «Отменить последнюю настройку».")
+        rb_df = branch_region_dataframe(runner, bsel)
+        if rb_df.empty:
+            st.caption("Субобласть ветки не задана — используется вся область проекта.")
+        else:
+            st.dataframe(rb_df, width="stretch", hide_index=True)
+
+        proj_bounds: Dict[str, Tuple[float, float]] = {}
+        for blk in runner.current_schema.blocks:
+            for nm, lo, hi in zip(blk.names, blk.lower, blk.upper):
+                proj_bounds[nm] = (float(lo), float(hi))
+        all_axes = list(proj_bounds.keys())
+        if all_axes:
+            rc = st.columns([2, 1.5, 1.5])
+            ax = rc[0].selectbox("Переменная", all_axes, key=f"camp_br_rb_ax_{bsel}")
+            def_lo, def_hi = rb_cur.get(ax, proj_bounds[ax])
+            step_v = 0.01 if ax in set(runner.current_schema.mixture_names) else 1.0
+            in_lo = float(rc[1].number_input(
+                "min (ветка)", value=float(def_lo), step=step_v, format="%.5g",
+                key=f"camp_br_rb_lo_{bsel}_{ax}"))
+            in_hi = float(rc[2].number_input(
+                "max (ветка)", value=float(def_hi), step=step_v, format="%.5g",
+                key=f"camp_br_rb_hi_{bsel}_{ax}"))
+            bc1, bc2, bc3 = st.columns(3)
+            if bc1.button("➕ Задать/обновить границу", key=f"camp_br_rb_set_{bsel}"):
+                try:
+                    updated = dict(rb_cur)
+                    updated[ax] = (in_lo, in_hi)
+                    ctrl.set_branch_region(bsel, updated)
+                    _invalidate_branch_caches()
+                    _flash(
+                        f"Субобласть ветки «{br.name}»: `{ax}` → [{in_lo:g}; {in_hi:g}].")
+                    st.rerun()
+                except (ValueError, KeyError) as exc:
+                    st.error(str(exc))
+            if ax in rb_cur and bc2.button("✖ Убрать эту ось", key=f"camp_br_rb_rm_{bsel}"):
+                try:
+                    updated = dict(rb_cur)
+                    updated.pop(ax, None)
+                    ctrl.set_branch_region(bsel, updated or None)
+                    _invalidate_branch_caches()
+                    _flash(f"Ограничение ветки по `{ax}` снято.")
+                    st.rerun()
+                except (ValueError, KeyError) as exc:
+                    st.error(str(exc))
+            if rb_cur and bc3.button("🗑 Сбросить субобласть", key=f"camp_br_rb_clear_{bsel}"):
+                try:
+                    ctrl.set_branch_region(bsel, None)
+                    _invalidate_branch_caches()
+                    _flash(f"Субобласть ветки «{br.name}» сброшена (используется область проекта).")
+                    st.rerun()
+                except (ValueError, KeyError) as exc:
+                    st.error(str(exc))
+
+
 def _render_branch_gate_editor(ctrl: "cv.CampaignController", bsel: str) -> None:
     """iter104 (UI 2.1): задать/снять собственный гейт ЖИВОЙ ветки.
 
@@ -6656,6 +6893,102 @@ def render_schema_evolution(ctrl: "cv.CampaignController") -> None:
         # --- iter104 (§16.2.1.5): область обучения моделей по отклику ---
         if runner.points:
             _render_training_scope_block(ctrl)
+            _render_response_transforms_block(ctrl)
+
+
+def _render_response_transforms_block(ctrl: "cv.CampaignController") -> None:
+    """iter112 (Блок 4 / iter111): Output Warping — выбор y_transform и CV-сравнение."""
+    runner = ctrl.runner
+    props = list(runner.property_names)
+    if not props:
+        return
+
+    st.markdown("**📈 Трансформации откликов (Output Warping, iter111)**")
+    tdf = response_transforms_dataframe(runner)
+    st.caption(
+        "Нелинейное преобразование отклика перед обучением GP-суррогата с "
+        "точным обращением моментов (15-узловая квадратура Гаусса–Эрмита). "
+        "Полезно для тяжёлых хвостов (`log`, `yeo_johnson`) и ограниченных шкал "
+        "(`logit` на `[lo, hi]`). CV-сравнение запускается по кнопке (5-fold CV)."
+    )
+    if not tdf.empty:
+        st.dataframe(tdf, width="stretch", hide_index=True)
+
+    c1, c2 = st.columns([2, 2])
+    wt_resp = c1.selectbox("Отклик (трансформация)", props, key="camp_ev_wt_resp")
+    cur_cfg = runner.response_transform(wt_resp)
+    cur_kind = str(cur_cfg.get("kind", "none"))
+    kinds = list(TRANSFORM_KIND_LABELS.keys())
+    wt_kind = c2.selectbox(
+        "Трансформация",
+        kinds,
+        index=(kinds.index(cur_kind) if cur_kind in kinds else 0),
+        format_func=lambda k: TRANSFORM_KIND_LABELS.get(k, k),
+        key=f"camp_ev_wt_kind_{wt_resp}",
+    )
+
+    extra_params: Dict[str, Any] = {}
+    logit_lo = float(cur_cfg.get("lo", 0.0)) if cur_kind == "logit" else 0.0
+    logit_hi = float(cur_cfg.get("hi", 100.0)) if cur_kind == "logit" else 100.0
+    logit_eps = float(cur_cfg.get("eps", 0.01)) if cur_kind == "logit" else 0.01
+    if wt_kind == "logit":
+        lc = st.columns(3)
+        logit_lo = float(lc[0].number_input(
+            "lo (нижняя граница шкалы)", value=logit_lo, step=1.0,
+            key=f"camp_ev_wt_lo_{wt_resp}"))
+        logit_hi = float(lc[1].number_input(
+            "hi (верхняя граница шкалы)", value=logit_hi, step=1.0,
+            key=f"camp_ev_wt_hi_{wt_resp}"))
+        logit_eps = float(lc[2].number_input(
+            "eps (отступ от границ)", min_value=1e-4, max_value=0.24,
+            value=logit_eps, step=0.005, format="%.4f",
+            key=f"camp_ev_wt_eps_{wt_resp}"))
+        extra_params = {"lo": logit_lo, "hi": logit_hi, "eps": logit_eps}
+
+    bc1, bc2, bc3 = st.columns([1.2, 1.4, 1.4])
+    if bc1.button("💾 Применить трансформацию", key="camp_ev_wt_apply"):
+        try:
+            with st.spinner(f"Переобучение модели «{wt_resp}» ({wt_kind})…"):
+                out = ctrl.set_response_transform(wt_resp, wt_kind, **extra_params)
+            _invalidate_branch_caches()
+            _flash(
+                f"«{wt_resp}»: трансформация "
+                f"{format_transform_spec(out['before'])} → "
+                f"{format_transform_spec(out['after'])}; модель переобучена.")
+            st.rerun()
+        except (ValueError, KeyError, RuntimeError) as exc:
+            st.error(str(exc))
+
+    inc_logit_cv = bc2.checkbox(
+        "Включить logit в CV", value=(wt_kind == "logit" or cur_kind == "logit"),
+        key=f"camp_ev_wt_cv_logit_{wt_resp}",
+        help="Добавит logit(lo, hi, eps) к стандартному набору none / log / yeo_johnson.")
+    if bc3.button("🔍 Сравнить по 5-fold CV", key="camp_ev_wt_cv_btn"):
+        try:
+            cands: Optional[List[Any]] = None
+            if inc_logit_cv:
+                # Берём стандартные кандидаты + указанный logit
+                i_p = runner.prop_index[wt_resp]
+                y_col = runner.Y[:, i_p] if runner.Y is not None and len(runner.Y) else np.array([])
+                y_fin = y_col[np.isfinite(y_col)]
+                cands = ["none"]
+                if y_fin.size > 0 and float(np.min(y_fin)) > 0.0:
+                    cands.append("log")
+                cands.append("yeo_johnson")
+                cands.append({"kind": "logit", "lo": logit_lo, "hi": logit_hi, "eps": logit_eps})
+            with st.spinner(f"Честная 5-fold CV трансформаций для «{wt_resp}»…"):
+                rows = ctrl.compare_response_transforms(
+                    wt_resp, candidates=cands, n_splits=5, seed=0)
+            st.session_state["camp_ev_wt_cv_out"] = {"response": wt_resp, "rows": rows}
+        except (ValueError, KeyError, RuntimeError) as exc:
+            st.session_state.pop("camp_ev_wt_cv_out", None)
+            st.error(str(exc))
+
+    cv_out = st.session_state.get("camp_ev_wt_cv_out")
+    if cv_out and cv_out.get("response") == wt_resp:
+        df_cmp = transform_comparison_dataframe(cv_out["rows"])
+        st.caption(f"5-fold CV сравнение для «{wt_resp}» (выше R², ниже RMSE/NLPD, cov95 ≈ 0.90–0.95):")
+        st.dataframe(df_cmp, width="stretch", hide_index=True)
 
 
 def _render_training_scope_block(ctrl: "cv.CampaignController") -> None:
@@ -6859,7 +7192,7 @@ def _render_correlation_analysis(runner) -> None:
         except (ValueError, KeyError) as exc:
             st.warning(f"Матрица отклики × отклики недоступна: {exc}")
 
-        st.markdown("**🧩 Взаимодействия и нелинейности 1..4 порядка для отклика**")
+        st.markdown("**🧩 Матрица корреляций до 4-х факторов (термы 1..4 порядка × отклики)**")
         measured_props = [
             p for p in runner.property_names
             if int(np.isfinite(runner.Y[:, runner.prop_index[p]]).sum()) >= 4
@@ -6868,17 +7201,84 @@ def _render_correlation_analysis(runner) -> None:
             st.caption("Нет откликов с ≥ 4 измерениями для анализа взаимодействий.")
             return
 
+        all_factors = list(cviz._extract_factor_table(
+            runner, include_block=inc_block).columns)
+
+        hm1, hm2, hm3, hm4 = st.columns([1, 1, 1, 1])
+        hm_max_deg = hm1.slider(
+            "Макс. порядок (матрица)", min_value=1, max_value=4, value=4,
+            step=1, key="camp_corr_ho_max_deg")
+        hm_min_deg = hm2.slider(
+            "Мин. порядок (матрица)", min_value=1, max_value=int(hm_max_deg),
+            value=1, step=1, key="camp_corr_ho_min_deg")
+        hm_top_terms = hm3.number_input(
+            "Показать топ-термов", min_value=5, max_value=100, value=35,
+            step=5, key="camp_corr_ho_top_terms")
+        hm_preset_k = hm4.number_input(
+            "Авто-факторов", min_value=2, max_value=min(10, max(2, len(all_factors))),
+            value=min(6, max(2, len(all_factors))), step=1,
+            key="camp_corr_ho_preset_k")
+
+        # Пресет по умолчанию — топ-K факторов по среднему |r| 1-го порядка
+        default_ho_facs = all_factors[:int(hm_preset_k)]
+        try:
+            _bfr = cviz.correlation_matrix_factors_responses(
+                runner, method=method, include_block=inc_block,
+                responses=measured_props, drop_empty_responses=False)
+            _sc = _bfr.corr.abs().mean(axis=1, skipna=True).dropna().sort_values(ascending=False)
+            if not _sc.empty:
+                default_ho_facs = list(_sc.index[:int(hm_preset_k)])
+        except (ValueError, KeyError):
+            pass
+
+        hm_facs = st.multiselect(
+            "Факторы для матрицы 1..4 порядка (до 4-х в произведении; ≤ 8 факторов для 4-го порядка)",
+            options=all_factors,
+            default=[f for f in default_ho_facs if f in all_factors],
+            key=f"camp_corr_ho_facs_{int(hm_preset_k)}_{int(inc_block)}",
+        )
+        hm_resps = st.multiselect(
+            "Отклики (столбцы матрицы; пусто = все измеренные)",
+            options=measured_props,
+            default=[],
+            key="camp_corr_ho_resps",
+        )
+        if hm_facs:
+            try:
+                res_ho = cviz.correlation_matrix_higher_order(
+                    runner,
+                    factors=hm_facs,
+                    max_degree=int(hm_max_deg),
+                    min_degree=int(hm_min_deg),
+                    method=method,
+                    responses=(hm_resps or measured_props),
+                    include_block=inc_block,
+                    top_terms=int(hm_top_terms),
+                )
+                if not res_ho.corr.empty:
+                    fig_ho = cviz.make_correlation_heatmap(
+                        res_ho,
+                        title=(
+                            f"Матрица корреляций термов ({int(hm_min_deg)}..{int(hm_max_deg)} "
+                            f"порядок) × отклики ({method}; * p < 0.05)"
+                        ),
+                    )
+                    st.plotly_chart(fig_ho, width="stretch")
+                else:
+                    st.caption("Нет невырожденных термов для выбранных факторов.")
+            except (ValueError, KeyError) as exc:
+                st.warning(str(exc))
+
+        st.markdown("**🎯 Детальный разбор взаимодействий 1..4 порядка для одного отклика**")
         ic1, ic2, ic3 = st.columns([2, 1, 1])
         resp_pick = ic1.selectbox("Отклик", measured_props, key="camp_inter_resp")
         max_deg = ic2.slider(
-            "Макс. порядок", min_value=1, max_value=4, value=3, step=1,
+            "Макс. порядок", min_value=1, max_value=4, value=4, step=1,
             key="camp_inter_deg")
         preset_k = ic3.number_input(
             "Топ-K факторов (пресет)", min_value=2, max_value=12, value=8,
             step=1, key="camp_inter_topk")
 
-        all_factors = list(cviz._extract_factor_table(
-            runner, include_block=inc_block).columns)
         default_facs = cviz.top_factors_by_first_order(
             runner, resp_pick, k=int(preset_k), method=method,
             include_block=inc_block)
@@ -7303,6 +7703,88 @@ def render_base_panel(ctrl: "cv.CampaignController") -> None:
                 except (ValueError, KeyError, IndexError, RuntimeError) as exc:
                     st.error(str(exc))
 
+    # iter112 (Блок 3 / iter110): МЯГКОЕ ИСКЛЮЧЕНИЕ ВЫБРОСОВ + ЗАМЕТКИ ТОЧЕК
+    _excl_df = excluded_report_dataframe(runner)
+    with st.expander(f"🚩 Мягкое исключение выбросов ({len(_excl_df)})"):
+        st.caption(
+            "В отличие от «не измерено», сырое число в базе НЕ удаляется (И-1) — "
+            "помеченная ячейка пропускается при обучении GP, в CV, в корреляциях "
+            "и в подсчёте d_best ветки. Исключение обратимо в один клик.")
+        if _excl_df.empty:
+            st.caption("Исключённых выбросов в базе нет.")
+        else:
+            st.dataframe(_excl_df, width="stretch", hide_index=True)
+
+        n_pts = len(getattr(runner, "points", []) or [])
+        if n_pts:
+            st.markdown("**Исключить ячейку как выброс**")
+            ex1, ex2 = st.columns([1, 2])
+            _ex_num = ex1.number_input(
+                "№ опыта", min_value=1, max_value=n_pts, value=1, step=1,
+                key="camp_excl_num")
+            _ex_resp = ex2.selectbox(
+                "Отклик", list(runner.property_names), key="camp_excl_resp")
+            _ex_reason = st.text_input(
+                "Причина исключения (обязательна)", key="camp_excl_reason",
+                placeholder="выброс 3000 (предел прибора)")
+            eb1, eb2 = st.columns(2)
+            if eb1.button("🚩 Исключить выброс", key="camp_excl_apply"):
+                try:
+                    out = ctrl.exclude_point_response(
+                        int(_ex_num) - 1, str(_ex_resp), str(_ex_reason))
+                    _invalidate_branch_caches()
+                    _flash(
+                        f"Опыт №{int(_ex_num)}, «{_ex_resp}» "
+                        f"(сырое={out['raw_value']:g}) мягко исключён из обучения. "
+                        f"Модели переобучены, ветки пересчитаны.")
+                    st.rerun()
+                except (ValueError, KeyError, IndexError, RuntimeError) as exc:
+                    st.error(str(exc))
+            if not _excl_df.empty and eb2.button(
+                "♻️ Вернуть в обучение", key="camp_excl_restore",
+                help="Снимает флаг исключения с выбранной пары (№ опыта, отклик)."
+            ):
+                try:
+                    out = ctrl.include_point_response(
+                        int(_ex_num) - 1, str(_ex_resp))
+                    _invalidate_branch_caches()
+                    if out.get("was_excluded"):
+                        _flash(
+                            f"Опыт №{int(_ex_num)}, «{_ex_resp}» возвращён в "
+                            f"обучение. Модели переобучены, ветки пересчитаны.")
+                        st.rerun()
+                    else:
+                        st.info("Эта ячейка не была помечена как выброс.")
+                except (ValueError, KeyError, IndexError, RuntimeError) as exc:
+                    st.error(str(exc))
+
+    with st.expander("📝 Паспорт точек — заметки оператора и лоты сырья"):
+        st.caption(
+            "Заметки оператора и снимок партий сырья (`material_lots`) на момент "
+            "опыта. Редактирование заметок не трогает координаты, отклики и модели (И-1).")
+        notes_df = point_notes_dataframe(runner)
+        edited_notes = st.data_editor(
+            notes_df, width="stretch", hide_index=True,
+            disabled=["№ опыта", "источник", "лоты сырья"],
+            key="camp_notes_editor")
+        if st.button("💾 Сохранить заметки точек", key="camp_notes_save"):
+            try:
+                n_upd = 0
+                for ridx in range(len(edited_notes)):
+                    ov = str(notes_df.iloc[ridx]["заметка"] or "").strip()
+                    nv_raw = edited_notes.iloc[ridx]["заметка"]
+                    nv = "" if pd.isna(nv_raw) else str(nv_raw).strip()
+                    if nv != ov:
+                        ctrl.set_point_note(ridx, nv or None)
+                        n_upd += 1
+                if n_upd:
+                    _flash(f"Заметки обновлены у {n_upd} опытов (модели не тронуты).")
+                    st.rerun()
+                else:
+                    st.info("Изменений заметок не обнаружено.")
+            except (ValueError, IndexError, RuntimeError) as exc:
+                st.error(str(exc))
+
     # §17.2.1: КОРРЕКЦИЯ ошибки ввода измеренных откликов (правка опечатки Y).
     with st.expander("✏️ Исправить измеренные отклики (коррекция ошибок ввода, "
                      "§17.2.1)"):
@@ -7433,7 +7915,11 @@ def render_branches_panel(ctrl: "cv.CampaignController") -> None:
     st.caption(f"Выбрана ветка **{rep['branch_name']}** (`{bsel}`). Роли "
                "откликов действуют ТОЛЬКО внутри этой ветки; при переходе на "
                "другую ветку роли будут другими.")
+    st.caption(branch_meta_caption(runner, bsel))
     st.dataframe(role_table_dataframe(rep), width="stretch")
+
+    # iter112 (Блок 3 / iter110): карточка продукта ветки + per-branch region_bounds
+    _render_branch_card_and_region(ctrl, bsel)
 
     with st.expander("💰 Почему за ρ есть/нет денег (§16.1)"):
         # P0: MC-оценка (n_mc=128) раньше считалась на КАЖДЫЙ rerun страницы

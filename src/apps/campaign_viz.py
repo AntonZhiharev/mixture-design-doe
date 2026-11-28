@@ -109,9 +109,13 @@ def _extract_factor_table(runner, *, include_block: bool = True,
     return pd.DataFrame(cols)
 
 
-def _extract_response_table(runner, responses: Optional[Sequence[str]] = None
-                            ) -> pd.DataFrame:
-    """Извлечь DataFrame откликов активной базы (MISSING → NaN)."""
+def _extract_response_table(
+    runner,
+    responses: Optional[Sequence[str]] = None,
+    *,
+    respect_excluded: bool = True,
+) -> pd.DataFrame:
+    """Извлечь DataFrame откликов активной базы (MISSING и мягко исключённые → NaN)."""
     Y = getattr(runner, "Y", None)
     if Y is None or len(Y) == 0:
         raise ValueError("Общая база пуста — сначала зафиксируйте измерения.")
@@ -121,7 +125,25 @@ def _extract_response_table(runner, responses: Optional[Sequence[str]] = None
     for r in chosen:
         if r not in runner.prop_index:
             raise KeyError(f"Отклик «{r}» не найден в проекте ({all_props}).")
-    return pd.DataFrame({r: Y[:, runner.prop_index[r]] for r in chosen})
+
+    pts = None
+    if respect_excluded and hasattr(runner, "_migrated_points") and hasattr(runner, "_not_excluded_mask"):
+        try:
+            pts = runner._migrated_points()
+            if len(pts) != len(Y):
+                pts = None
+        except Exception:  # noqa: BLE001
+            pts = None
+
+    cols: Dict[str, np.ndarray] = {}
+    for r in chosen:
+        arr = Y[:, runner.prop_index[r]].copy()
+        if pts is not None:
+            keep = np.asarray(runner._not_excluded_mask(pts, r), dtype=bool)
+            if len(keep) == len(arr):
+                arr[~keep] = np.nan
+        cols[r] = arr
+    return pd.DataFrame(cols)
 
 
 def correlation_matrix_factors_responses(
@@ -131,12 +153,14 @@ def correlation_matrix_factors_responses(
     include_block: bool = True,
     responses: Optional[Sequence[str]] = None,
     drop_empty_responses: bool = True,
+    respect_excluded: bool = True,
 ) -> CorrelationMatrixResult:
     """Матрица корреляций (факторы × отклики) + p-values + парные n."""
     if method not in VALID_METHODS:
         raise ValueError(f"method должен быть из {VALID_METHODS}, дано {method!r}.")
     df_f = _extract_factor_table(runner, include_block=include_block)
-    df_r = _extract_response_table(runner, responses=responses)
+    df_r = _extract_response_table(
+        runner, responses=responses, respect_excluded=respect_excluded)
     if drop_empty_responses:
         keep_cols = [c for c in df_r.columns if int(np.isfinite(df_r[c]).sum()) >= 3]
         df_r = df_r[keep_cols]
@@ -170,11 +194,13 @@ def correlation_matrix_responses(
     method: str = "pearson",
     responses: Optional[Sequence[str]] = None,
     drop_empty_responses: bool = True,
+    respect_excluded: bool = True,
 ) -> CorrelationMatrixResult:
     """Симметричная матрица корреляций (отклики × отклики) + p-values + парные n."""
     if method not in VALID_METHODS:
         raise ValueError(f"method должен быть из {VALID_METHODS}, дано {method!r}.")
-    df_r = _extract_response_table(runner, responses=responses)
+    df_r = _extract_response_table(
+        runner, responses=responses, respect_excluded=respect_excluded)
     if drop_empty_responses:
         keep_cols = [c for c in df_r.columns if int(np.isfinite(df_r[c]).sum()) >= 3]
         df_r = df_r[keep_cols]
@@ -238,6 +264,50 @@ def _format_term_name(combo: Tuple[str, ...]) -> str:
     return " * ".join(parts)
 
 
+def _generate_term_combos(
+    factors: Sequence[str],
+    proc_set: set,
+    max_degree: int,
+    *,
+    min_degree: int = 1,
+    max_terms: int = MAX_INTERACTION_TERMS,
+) -> List[Tuple[str, ...]]:
+    """Сгенерировать мультимножества факторов степеней ``min_degree..max_degree``.
+
+    Для process-осей допускаются чистые и смешанные степени; для mixture-долей
+    и блока — только кросс-произведения без повторений.
+    """
+    deg_min = int(min_degree)
+    deg_max = int(max_degree)
+    if deg_max < 1 or deg_max > 4:
+        raise ValueError(f"max_degree должен быть в диапазоне 1..4, дано {max_degree}.")
+    if deg_min < 1 or deg_min > deg_max:
+        raise ValueError(
+            f"min_degree должен быть в диапазоне 1..{deg_max}, дано {min_degree}.")
+
+    term_combos: List[Tuple[str, ...]] = []
+    seen_combos = set()
+    for d in range(deg_min, deg_max + 1):
+        for combo in combinations_with_replacement(factors, d):
+            counts: Dict[str, int] = {}
+            bad = False
+            for nm in combo:
+                counts[nm] = counts.get(nm, 0) + 1
+                if counts[nm] > 1 and nm not in proc_set:
+                    bad = True
+                    break
+            if bad or combo in seen_combos:
+                continue
+            seen_combos.add(combo)
+            term_combos.append(combo)
+            if len(term_combos) > int(max_terms):
+                raise ValueError(
+                    f"Слишком много термов (> {max_terms}) для {len(factors)} "
+                    f"факторов и степени {deg_max}. Уменьшите число "
+                    f"факторов (например до 8–10) или max_degree.")
+    return term_combos
+
+
 def higher_order_correlations(
     runner,
     response: str,
@@ -249,6 +319,7 @@ def higher_order_correlations(
     top_k: int = 50,
     include_block: bool = True,
     max_terms: int = MAX_INTERACTION_TERMS,
+    respect_excluded: bool = True,
 ) -> pd.DataFrame:
     """Корреляции термов факторов степени 1..``max_degree`` с откликом ``response``.
 
@@ -263,7 +334,8 @@ def higher_order_correlations(
         raise ValueError(f"max_degree должен быть в диапазоне 1..4, дано {max_degree}.")
 
     df_f = _extract_factor_table(runner, include_block=include_block)
-    df_r = _extract_response_table(runner, responses=[response])
+    df_r = _extract_response_table(
+        runner, responses=[response], respect_excluded=respect_excluded)
     y_all = df_r[response].to_numpy(dtype=float)
     valid = np.isfinite(y_all)
     n_obs = int(valid.sum())
@@ -285,26 +357,8 @@ def higher_order_correlations(
             f"Факторы не найдены в базе: {missing_f} (доступны: {list(df_f.columns)}).")
 
     proc_set = set(runner.current_schema.process_names)
-    term_combos: List[Tuple[str, ...]] = []
-    seen_combos = set()
-    for d in range(1, deg_max + 1):
-        for combo in combinations_with_replacement(sel, d):
-            counts: Dict[str, int] = {}
-            bad = False
-            for nm in combo:
-                counts[nm] = counts.get(nm, 0) + 1
-                if counts[nm] > 1 and nm not in proc_set:
-                    bad = True
-                    break
-            if bad or combo in seen_combos:
-                continue
-            seen_combos.add(combo)
-            term_combos.append(combo)
-            if len(term_combos) > int(max_terms):
-                raise ValueError(
-                    f"Слишком много термов (> {max_terms}) для {len(sel)} "
-                    f"факторов и степени {deg_max}. Уменьшите число "
-                    f"факторов (например до 8–10) или max_degree.")
+    term_combos = _generate_term_combos(
+        sel, proc_set, deg_max, min_degree=1, max_terms=max_terms)
 
     y = y_all[valid]
     vecs: Dict[str, np.ndarray] = {}
@@ -343,6 +397,121 @@ def higher_order_correlations(
     if top_k is not None and int(top_k) > 0:
         df_out = df_out.head(int(top_k)).reset_index(drop=True)
     return df_out[["term", "degree", "r", "abs_r", "p_value", "q_value", "n"]]
+
+
+def correlation_matrix_higher_order(
+    runner,
+    factors: Optional[Sequence[str]] = None,
+    *,
+    max_degree: int = 4,
+    min_degree: int = 1,
+    method: str = "pearson",
+    center: bool = True,
+    responses: Optional[Sequence[str]] = None,
+    drop_empty_responses: bool = True,
+    include_block: bool = True,
+    top_terms: int = 40,
+    max_terms: int = MAX_INTERACTION_TERMS,
+    respect_excluded: bool = True,
+) -> CorrelationMatrixResult:
+    """Матрица корреляций (термы 1..4 порядка × отклики) + p-values + парные n.
+
+    Строки — полиномиальные и кросс-термы выбранных факторов до степени
+    ``max_degree`` (до 4 факторов в произведении), отсортированные по
+    максимальному ``|r|`` среди показанных откликов (верхние ``top_terms``).
+    Если ``factors`` не заданы — берутся топ-6 факторов по среднему ``|r|``
+    1-го порядка по всем откликам.
+    """
+    if method not in VALID_METHODS:
+        raise ValueError(f"method должен быть из {VALID_METHODS}, дано {method!r}.")
+
+    df_f = _extract_factor_table(runner, include_block=include_block)
+    df_r = _extract_response_table(
+        runner, responses=responses, respect_excluded=respect_excluded)
+    if drop_empty_responses:
+        keep_cols = [c for c in df_r.columns if int(np.isfinite(df_r[c]).sum()) >= 4]
+        df_r = df_r[keep_cols]
+
+    r_names = list(df_r.columns)
+    if not r_names:
+        empty = pd.DataFrame()
+        return CorrelationMatrixResult(
+            corr=empty, pvalues=empty.copy(), counts=empty.copy(), method=method)
+
+    if factors is None:
+        base_fr = correlation_matrix_factors_responses(
+            runner, method=method, include_block=include_block,
+            responses=r_names, drop_empty_responses=False,
+            respect_excluded=respect_excluded)
+        score = (base_fr.corr.abs().mean(axis=1, skipna=True)
+                 .dropna().sort_values(ascending=False))
+        sel = list(score.index[:min(6, len(score))])
+    else:
+        sel = [str(f) for f in factors]
+    if not sel:
+        raise ValueError("Не выбран ни один фактор для матрицы взаимодействий.")
+    missing_f = [f for f in sel if f not in df_f.columns]
+    if missing_f:
+        raise KeyError(
+            f"Факторы не найдены в базе: {missing_f} (доступны: {list(df_f.columns)}).")
+
+    proc_set = set(runner.current_schema.process_names)
+    term_combos = _generate_term_combos(
+        sel, proc_set, max_degree, min_degree=min_degree, max_terms=max_terms)
+
+    n_all = len(df_f)
+    raw_vecs: Dict[str, np.ndarray] = {}
+    for nm in sel:
+        v = df_f[nm].to_numpy(dtype=float)
+        if center:
+            sd = float(np.nanstd(v))
+            v = (v - float(np.nanmean(v))) / sd if sd > 1e-15 else np.zeros_like(v)
+        raw_vecs[nm] = v
+
+    term_names: List[str] = []
+    term_vecs: List[np.ndarray] = []
+    for combo in term_combos:
+        z = np.ones(n_all, dtype=float)
+        for nm in combo:
+            z = z * raw_vecs[nm]
+        if float(np.nanstd(z)) <= 1e-15:
+            continue
+        term_names.append(_format_term_name(combo))
+        term_vecs.append(z)
+
+    if not term_names:
+        empty = pd.DataFrame(columns=r_names)
+        return CorrelationMatrixResult(
+            corr=empty, pvalues=empty.copy(), counts=empty.copy(), method=method)
+
+    n_t = len(term_names)
+    n_r = len(r_names)
+    mat_r = np.full((n_t, n_r), np.nan, dtype=float)
+    mat_p = np.full((n_t, n_r), np.nan, dtype=float)
+    mat_n = np.zeros((n_t, n_r), dtype=int)
+
+    y_cols = [df_r[rn].to_numpy(dtype=float) for rn in r_names]
+    for i, zv in enumerate(term_vecs):
+        for j, yv in enumerate(y_cols):
+            rv, pv, nv = _pairwise_corr(zv, yv, method)
+            mat_r[i, j] = rv
+            mat_p[i, j] = pv
+            mat_n[i, j] = nv
+
+    with np.errstate(all="ignore"):
+        max_abs = np.nanmax(np.abs(mat_r), axis=1)
+    keep_idx = [i for i in range(n_t) if np.isfinite(max_abs[i])]
+    keep_idx.sort(key=lambda i: (-float(max_abs[i]), term_names[i]))
+    if top_terms is not None and int(top_terms) > 0:
+        keep_idx = keep_idx[:int(top_terms)]
+
+    sel_names = [term_names[i] for i in keep_idx]
+    return CorrelationMatrixResult(
+        corr=pd.DataFrame(mat_r[keep_idx], index=sel_names, columns=r_names),
+        pvalues=pd.DataFrame(mat_p[keep_idx], index=sel_names, columns=r_names),
+        counts=pd.DataFrame(mat_n[keep_idx], index=sel_names, columns=r_names),
+        method=method,
+    )
 
 
 def make_correlation_heatmap(

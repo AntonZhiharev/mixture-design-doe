@@ -7153,7 +7153,7 @@ def render_screening_analysis(ctrl: "cv.CampaignController") -> None:
 
 
 def _render_correlation_analysis(runner) -> None:
-    """iter107: интерактивные матрицы корреляций и взаимодействия 1..4 порядка."""
+    """iter107/113: интерактивные матрицы корреляций и взаимодействия 1..4 порядка."""
     from . import campaign_viz as cviz
 
     if getattr(runner, "X", None) is None or len(runner.X) < 3:
@@ -7161,23 +7161,55 @@ def _render_correlation_analysis(runner) -> None:
 
     with st.expander("🔥 Матрицы корреляций и взаимодействия 1..4 порядка",
                      expanded=True):
-        c1, c2 = st.columns([1, 1])
+        phr_avail = cviz.can_use_phr_scale(runner)
+        c1, c2, c3 = st.columns([1.2, 1.3, 1.0])
         method = c1.radio(
             "Метод корреляции", ["pearson", "spearman"],
             format_func=lambda m: (
                 "Пирсон (линейная)" if m == "pearson" else "Спирмен (ранговая)"),
             horizontal=True, key="camp_corr_method")
-        inc_block = c2.checkbox(
+        if phr_avail:
+            mix_scale = c2.radio(
+                "Шкала смеси", ["phr", "fraction"],
+                format_func=lambda s: (
+                    "phr (на 100 ч. базы)" if s == "phr" else "Массовые доли"),
+                horizontal=True, key="camp_corr_mix_scale")
+        else:
+            mix_scale = "fraction"
+            c2.caption("Шкала смеси: массовые доли (phr-спека не задана)")
+        inc_block = c3.checkbox(
             "Включать «Блок» в матрицу факторов", value=True,
             key="camp_corr_inc_block")
 
+        scale_label = "phr" if mix_scale == "phr" else "доли"
+
+        try:
+            df_fac_all, eff_scale, dropped_consts = cviz.extract_factor_table(
+                runner, include_block=inc_block, mixture_scale=mix_scale,
+                drop_constants=True)
+            all_factors = list(df_fac_all.columns)
+        except (ValueError, KeyError) as exc:
+            st.warning(f"Факторы недоступны: {exc}")
+            return
+
+        if dropped_consts:
+            unit = " phr" if eff_scale == "phr" else ""
+            const_txt = ", ".join(f"{nm} = {val:.4g}{unit}" for nm, val in dropped_consts)
+            st.info(
+                f"Исключены константные факторы в шкале «{scale_label}»: {const_txt}."
+            )
+
         try:
             res_fr = cviz.correlation_matrix_factors_responses(
-                runner, method=method, include_block=inc_block)
+                runner, method=method, include_block=inc_block,
+                mixture_scale=mix_scale)
             if not res_fr.corr.empty:
                 fig_fr = cviz.make_correlation_heatmap(
                     res_fr,
-                    title=f"Корреляции: факторы × отклики ({method}; * p < 0.05)")
+                    title=(
+                        f"Корреляции: факторы ({scale_label}) × отклики "
+                        f"({method}; * p < 0.05)"
+                    ))
                 st.plotly_chart(fig_fr, width="stretch")
         except (ValueError, KeyError) as exc:
             st.warning(f"Матрица факторы × отклики недоступна: {exc}")
@@ -7201,9 +7233,6 @@ def _render_correlation_analysis(runner) -> None:
             st.caption("Нет откликов с ≥ 4 измерениями для анализа взаимодействий.")
             return
 
-        all_factors = list(cviz._extract_factor_table(
-            runner, include_block=inc_block).columns)
-
         hm1, hm2, hm3, hm4 = st.columns([1, 1, 1, 1])
         hm_max_deg = hm1.slider(
             "Макс. порядок (матрица)", min_value=1, max_value=4, value=4,
@@ -7224,7 +7253,8 @@ def _render_correlation_analysis(runner) -> None:
         try:
             _bfr = cviz.correlation_matrix_factors_responses(
                 runner, method=method, include_block=inc_block,
-                responses=measured_props, drop_empty_responses=False)
+                responses=measured_props, drop_empty_responses=False,
+                mixture_scale=mix_scale)
             _sc = _bfr.corr.abs().mean(axis=1, skipna=True).dropna().sort_values(ascending=False)
             if not _sc.empty:
                 default_ho_facs = list(_sc.index[:int(hm_preset_k)])
@@ -7235,7 +7265,7 @@ def _render_correlation_analysis(runner) -> None:
             "Факторы для матрицы 1..4 порядка (до 4-х в произведении; ≤ 8 факторов для 4-го порядка)",
             options=all_factors,
             default=[f for f in default_ho_facs if f in all_factors],
-            key=f"camp_corr_ho_facs_{int(hm_preset_k)}_{int(inc_block)}",
+            key=f"camp_corr_ho_facs_{int(hm_preset_k)}_{int(inc_block)}_{mix_scale}",
         )
         hm_resps = st.multiselect(
             "Отклики (столбцы матрицы; пусто = все измеренные)",
@@ -7254,13 +7284,14 @@ def _render_correlation_analysis(runner) -> None:
                     responses=(hm_resps or measured_props),
                     include_block=inc_block,
                     top_terms=int(hm_top_terms),
+                    mixture_scale=mix_scale,
                 )
                 if not res_ho.corr.empty:
                     fig_ho = cviz.make_correlation_heatmap(
                         res_ho,
                         title=(
                             f"Матрица корреляций термов ({int(hm_min_deg)}..{int(hm_max_deg)} "
-                            f"порядок) × отклики ({method}; * p < 0.05)"
+                            f"порядок, {scale_label}) × отклики ({method}; * p < 0.05)"
                         ),
                     )
                     st.plotly_chart(fig_ho, width="stretch")
@@ -7281,12 +7312,12 @@ def _render_correlation_analysis(runner) -> None:
 
         default_facs = cviz.top_factors_by_first_order(
             runner, resp_pick, k=int(preset_k), method=method,
-            include_block=inc_block)
+            include_block=inc_block, mixture_scale=mix_scale)
         chosen_facs = st.multiselect(
             "Факторы (по умолчанию топ-K по 1-му порядку; ≤ 10 для 4-го порядка)",
             options=all_factors,
             default=[f for f in default_facs if f in all_factors],
-            key=f"camp_inter_facs_{resp_pick}_{int(preset_k)}",
+            key=f"camp_inter_facs_{resp_pick}_{int(preset_k)}_{mix_scale}",
         )
         st.caption(
             "⚠️ Множественное тестирование: при большом числе комбинаций "
@@ -7297,7 +7328,8 @@ def _render_correlation_analysis(runner) -> None:
                 df_int = cviz.higher_order_correlations(
                     runner, resp_pick, factors=chosen_facs,
                     max_degree=int(max_deg), method=method,
-                    include_block=inc_block, top_k=50)
+                    include_block=inc_block, top_k=50,
+                    mixture_scale=mix_scale)
                 if not df_int.empty:
                     fig_bar = cviz.make_interactions_bar_chart(
                         df_int, response=resp_pick, method=method, top_n=25)

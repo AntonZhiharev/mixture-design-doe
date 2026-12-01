@@ -23,7 +23,10 @@ from scipy import stats
 
 
 VALID_METHODS = ("pearson", "spearman")
+VALID_MIXTURE_SCALES = ("auto", "phr", "fraction")
 MAX_INTERACTION_TERMS = 20000
+_CONST_REL_TOL = 1e-9
+_CONST_ABS_TOL = 1e-12
 
 
 @dataclass
@@ -34,6 +37,113 @@ class CorrelationMatrixResult:
     pvalues: pd.DataFrame
     counts: pd.DataFrame
     method: str
+    mixture_scale: str = "fraction"
+    dropped_constants: Tuple[Tuple[str, float], ...] = ()
+
+
+def can_use_phr_scale(runner) -> bool:
+    """Проверить, можно ли перевести mixture-координаты runner.X в phr."""
+    X = getattr(runner, "X", None)
+    spec = getattr(runner, "phr_spec", None)
+    if spec is None or X is None or len(X) == 0:
+        return False
+    mix_names = list(runner.current_schema.mixture_names)
+    if list(spec.component_names) != mix_names:
+        return False
+    X_arr = np.atleast_2d(np.asarray(X, dtype=float))
+    try:
+        spec.fractions_to_phr(X_arr[:, :len(mix_names)])
+    except (ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
+def _resolve_mixture_scale(runner, mixture_scale: str) -> str:
+    """Разрешить ``mixture_scale`` ('auto'|'phr'|'fraction') в 'phr' или 'fraction'."""
+    if mixture_scale not in VALID_MIXTURE_SCALES:
+        raise ValueError(
+            f"mixture_scale должен быть из {VALID_MIXTURE_SCALES}, дано {mixture_scale!r}."
+        )
+    if mixture_scale == "fraction":
+        return "fraction"
+    if mixture_scale == "auto":
+        return "phr" if can_use_phr_scale(runner) else "fraction"
+    # mixture_scale == "phr"
+    if not can_use_phr_scale(runner):
+        raise ValueError(
+            "Шкала 'phr' недоступна: у проекта нет согласованной phr_spec с якорем "
+            "для текущих mixture-компонентов."
+        )
+    return "phr"
+
+
+def _is_constant_series(arr: np.ndarray) -> Tuple[bool, float]:
+    """Проверить, является ли вектор практически константой (с учётом погрешности округления)."""
+    finite = arr[np.isfinite(arr)]
+    if len(finite) == 0:
+        return True, float("nan")
+    mean_v = float(np.mean(finite))
+    sd = float(np.std(finite))
+    tol = max(_CONST_ABS_TOL, _CONST_REL_TOL * max(1.0, abs(mean_v)))
+    return (sd <= tol), mean_v
+
+
+def extract_factor_table(
+    runner,
+    *,
+    include_block: bool = True,
+    use_real_process: bool = True,
+    mixture_scale: str = "auto",
+    drop_constants: bool = True,
+) -> Tuple[pd.DataFrame, str, Tuple[Tuple[str, float], ...]]:
+    """Извлечь DataFrame факторов, фактическую шкалу смеси и список отброшенных констант."""
+    X = getattr(runner, "X", None)
+    if X is None or len(X) == 0:
+        raise ValueError("Общая база пуста — сначала зафиксируйте измерения.")
+    X = np.atleast_2d(np.asarray(X, dtype=float))
+    sch = runner.current_schema
+    mix_names = list(sch.mixture_names)
+    proc_names = list(sch.process_names)
+    q = len(mix_names)
+    d = len(proc_names)
+
+    scale = _resolve_mixture_scale(runner, mixture_scale)
+    mix_mat = X[:, :q].copy()
+    if scale == "phr":
+        mix_mat = np.atleast_2d(
+            np.asarray(runner.phr_spec.fractions_to_phr(mix_mat), dtype=float)
+        )
+
+    cols: Dict[str, np.ndarray] = {}
+    dropped: List[Tuple[str, float]] = []
+    for j, nm in enumerate(mix_names):
+        vec = mix_mat[:, j]
+        is_const, cval = _is_constant_series(vec)
+        if drop_constants and is_const:
+            dropped.append((nm, cval))
+            continue
+        cols[nm] = vec
+
+    if d > 0:
+        pb = sch.process_block()
+        proc_mat = X[:, q:q + d].copy()
+        if use_real_process and pb is not None:
+            for i in range(len(proc_mat)):
+                proc_mat[i] = pb.from_code(proc_mat[i])
+        for j, nm in enumerate(proc_names):
+            vec = proc_mat[:, j]
+            is_const, cval = _is_constant_series(vec)
+            if drop_constants and is_const:
+                dropped.append((nm, cval))
+                continue
+            cols[nm] = vec
+
+    if include_block:
+        blocks = np.asarray(runner.point_blocks(), dtype=float)
+        if len(blocks) == len(X) and len(set(blocks.tolist())) >= 2:
+            cols["Блок"] = blocks
+
+    return pd.DataFrame(cols), scale, tuple(dropped)
 
 
 def _pairwise_corr(x: np.ndarray, y: np.ndarray, method: str) -> Tuple[float, float, int]:
@@ -76,37 +186,23 @@ def _benjamini_hochberg(pvalues: np.ndarray) -> np.ndarray:
     return q
 
 
-def _extract_factor_table(runner, *, include_block: bool = True,
-                          use_real_process: bool = True) -> pd.DataFrame:
+def _extract_factor_table(
+    runner,
+    *,
+    include_block: bool = True,
+    use_real_process: bool = True,
+    mixture_scale: str = "auto",
+    drop_constants: bool = True,
+) -> pd.DataFrame:
     """Извлечь DataFrame факторов активной базы: mixture + process [+ Блок]."""
-    X = getattr(runner, "X", None)
-    if X is None or len(X) == 0:
-        raise ValueError("Общая база пуста — сначала зафиксируйте измерения.")
-    X = np.atleast_2d(np.asarray(X, dtype=float))
-    sch = runner.current_schema
-    mix_names = list(sch.mixture_names)
-    proc_names = list(sch.process_names)
-    q = len(mix_names)
-    d = len(proc_names)
-
-    cols: Dict[str, np.ndarray] = {}
-    for j, nm in enumerate(mix_names):
-        cols[nm] = X[:, j].copy()
-
-    if d > 0:
-        pb = sch.process_block()
-        proc_mat = X[:, q:q + d].copy()
-        if use_real_process and pb is not None:
-            for i in range(len(proc_mat)):
-                proc_mat[i] = pb.from_code(proc_mat[i])
-        for j, nm in enumerate(proc_names):
-            cols[nm] = proc_mat[:, j]
-
-    if include_block:
-        blocks = np.asarray(runner.point_blocks(), dtype=float)
-        if len(blocks) == len(X) and len(set(blocks.tolist())) >= 2:
-            cols["Блок"] = blocks
-    return pd.DataFrame(cols)
+    df_f, _, _ = extract_factor_table(
+        runner,
+        include_block=include_block,
+        use_real_process=use_real_process,
+        mixture_scale=mixture_scale,
+        drop_constants=drop_constants,
+    )
+    return df_f
 
 
 def _extract_response_table(
@@ -154,11 +250,18 @@ def correlation_matrix_factors_responses(
     responses: Optional[Sequence[str]] = None,
     drop_empty_responses: bool = True,
     respect_excluded: bool = True,
+    mixture_scale: str = "auto",
+    drop_constants: bool = True,
 ) -> CorrelationMatrixResult:
     """Матрица корреляций (факторы × отклики) + p-values + парные n."""
     if method not in VALID_METHODS:
         raise ValueError(f"method должен быть из {VALID_METHODS}, дано {method!r}.")
-    df_f = _extract_factor_table(runner, include_block=include_block)
+    df_f, scale, dropped = extract_factor_table(
+        runner,
+        include_block=include_block,
+        mixture_scale=mixture_scale,
+        drop_constants=drop_constants,
+    )
     df_r = _extract_response_table(
         runner, responses=responses, respect_excluded=respect_excluded)
     if drop_empty_responses:
@@ -185,6 +288,8 @@ def correlation_matrix_factors_responses(
         pvalues=pd.DataFrame(mat_p, index=f_names, columns=r_names),
         counts=pd.DataFrame(mat_n, index=f_names, columns=r_names),
         method=method,
+        mixture_scale=scale,
+        dropped_constants=dropped,
     )
 
 
@@ -242,11 +347,14 @@ def top_factors_by_first_order(
     k: int = 8,
     method: str = "pearson",
     include_block: bool = True,
+    mixture_scale: str = "auto",
+    drop_constants: bool = True,
 ) -> List[str]:
     """Пресет: выбрать топ-K факторов с наибольшим |r| 1-го порядка к отклику."""
     res = correlation_matrix_factors_responses(
         runner, method=method, include_block=include_block,
-        responses=[response], drop_empty_responses=False)
+        responses=[response], drop_empty_responses=False,
+        mixture_scale=mixture_scale, drop_constants=drop_constants)
     col = res.corr[response].abs().dropna().sort_values(ascending=False)
     return list(col.index[: max(1, int(k))])
 
@@ -320,11 +428,13 @@ def higher_order_correlations(
     include_block: bool = True,
     max_terms: int = MAX_INTERACTION_TERMS,
     respect_excluded: bool = True,
+    mixture_scale: str = "auto",
+    drop_constants: bool = True,
 ) -> pd.DataFrame:
     """Корреляции термов факторов степени 1..``max_degree`` с откликом ``response``.
 
     Для process-осей допускаются чистые и смешанные степени (``T^2``, ``T^3``,
-    ``T^4``, ``T^2 * A``); для mixture-долей и блока — кросс-произведения без
+    ``T^4``, ``T^2 * A``); для mixture-компонентов и блока — кросс-произведения без
     повторений. Возвращает DataFrame (``term, degree, r, abs_r, p_value, q_value, n``).
     """
     if method not in VALID_METHODS:
@@ -333,7 +443,12 @@ def higher_order_correlations(
     if deg_max < 1 or deg_max > 4:
         raise ValueError(f"max_degree должен быть в диапазоне 1..4, дано {max_degree}.")
 
-    df_f = _extract_factor_table(runner, include_block=include_block)
+    df_f, _, _ = extract_factor_table(
+        runner,
+        include_block=include_block,
+        mixture_scale=mixture_scale,
+        drop_constants=drop_constants,
+    )
     df_r = _extract_response_table(
         runner, responses=[response], respect_excluded=respect_excluded)
     y_all = df_r[response].to_numpy(dtype=float)
@@ -346,7 +461,8 @@ def higher_order_correlations(
     if factors is None:
         sel = top_factors_by_first_order(
             runner, response, k=min(8, len(df_f.columns)),
-            method=method, include_block=include_block)
+            method=method, include_block=include_block,
+            mixture_scale=mixture_scale, drop_constants=drop_constants)
     else:
         sel = [str(f) for f in factors]
     if not sel:
@@ -413,6 +529,8 @@ def correlation_matrix_higher_order(
     top_terms: int = 40,
     max_terms: int = MAX_INTERACTION_TERMS,
     respect_excluded: bool = True,
+    mixture_scale: str = "auto",
+    drop_constants: bool = True,
 ) -> CorrelationMatrixResult:
     """Матрица корреляций (термы 1..4 порядка × отклики) + p-values + парные n.
 
@@ -425,7 +543,12 @@ def correlation_matrix_higher_order(
     if method not in VALID_METHODS:
         raise ValueError(f"method должен быть из {VALID_METHODS}, дано {method!r}.")
 
-    df_f = _extract_factor_table(runner, include_block=include_block)
+    df_f, scale, dropped = extract_factor_table(
+        runner,
+        include_block=include_block,
+        mixture_scale=mixture_scale,
+        drop_constants=drop_constants,
+    )
     df_r = _extract_response_table(
         runner, responses=responses, respect_excluded=respect_excluded)
     if drop_empty_responses:
@@ -436,13 +559,15 @@ def correlation_matrix_higher_order(
     if not r_names:
         empty = pd.DataFrame()
         return CorrelationMatrixResult(
-            corr=empty, pvalues=empty.copy(), counts=empty.copy(), method=method)
+            corr=empty, pvalues=empty.copy(), counts=empty.copy(),
+            method=method, mixture_scale=scale, dropped_constants=dropped)
 
     if factors is None:
         base_fr = correlation_matrix_factors_responses(
             runner, method=method, include_block=include_block,
             responses=r_names, drop_empty_responses=False,
-            respect_excluded=respect_excluded)
+            respect_excluded=respect_excluded,
+            mixture_scale=scale, drop_constants=drop_constants)
         score = (base_fr.corr.abs().mean(axis=1, skipna=True)
                  .dropna().sort_values(ascending=False))
         sel = list(score.index[:min(6, len(score))])
@@ -482,7 +607,8 @@ def correlation_matrix_higher_order(
     if not term_names:
         empty = pd.DataFrame(columns=r_names)
         return CorrelationMatrixResult(
-            corr=empty, pvalues=empty.copy(), counts=empty.copy(), method=method)
+            corr=empty, pvalues=empty.copy(), counts=empty.copy(),
+            method=method, mixture_scale=scale, dropped_constants=dropped)
 
     n_t = len(term_names)
     n_r = len(r_names)
@@ -511,6 +637,8 @@ def correlation_matrix_higher_order(
         pvalues=pd.DataFrame(mat_p[keep_idx], index=sel_names, columns=r_names),
         counts=pd.DataFrame(mat_n[keep_idx], index=sel_names, columns=r_names),
         method=method,
+        mixture_scale=scale,
+        dropped_constants=dropped,
     )
 
 

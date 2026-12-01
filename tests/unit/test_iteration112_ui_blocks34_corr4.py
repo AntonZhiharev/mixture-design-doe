@@ -102,6 +102,63 @@ class TestHigherOrderCorrelationMatrix:
             cviz.correlation_matrix_higher_order(
                 r, factors=["A", "B"], min_degree=4, max_degree=2)
 
+    def test_phr_scale_drops_constant_background_component(self):
+        from src.design.phr_sampler import PhrNode, PhrSpec
+
+        spec = PhrSpec(nodes=[
+            PhrNode("PVC", mode="fixed", value=100.0),
+            PhrNode("Chalk", mode="absolute", lo=5.0, hi=90.0),
+            PhrNode("Additive", mode="absolute", lo=0.5, hi=5.0),
+            PhrNode("SA_bg", mode="fixed", value=0.1),
+        ])
+        r = ui.build_setup_runner(
+            mixture_names=["PVC", "Chalk", "Additive", "SA_bg"],
+            process_names=["T"],
+            process_lower=[150.0],
+            process_upper=[180.0],
+            response_names=["rho"],
+            seed=23, n_restarts=1,
+        )
+        r.set_phr_spec(spec)
+        X = r.propose_seed(30, seed=23)
+        P = spec.fractions_to_phr(X[:, :4])
+        rng = np.random.default_rng(23)
+        # Плотность линейно зависит от мела в phr; SA_bg = 0.1 phr (константа)
+        rho = 1.35 + 0.005 * P[:, 1] + rng.normal(0.0, 0.005, len(X))
+        r.commit_seed(X, rho[:, None])
+
+        assert cviz.can_use_phr_scale(r) is True
+
+        # В массовых долях SA_bg и PVC ложно коррелируют с rho из-за замыкания
+        fr_frac = cviz.correlation_matrix_factors_responses(
+            r, method="pearson", mixture_scale="fraction")
+        assert fr_frac.mixture_scale == "fraction"
+        assert "SA_bg" in fr_frac.corr.index
+        assert abs(fr_frac.corr.loc["SA_bg", "rho"]) > 0.90
+
+        # В phr (и по умолчанию 'auto') SA_bg и PVC — константы и исключаются
+        fr_phr = cviz.correlation_matrix_factors_responses(
+            r, method="pearson", mixture_scale="auto")
+        assert fr_phr.mixture_scale == "phr"
+        assert "SA_bg" not in fr_phr.corr.index
+        assert "PVC" not in fr_phr.corr.index
+        assert "Chalk" in fr_phr.corr.index
+        assert fr_phr.corr.loc["Chalk", "rho"] > 0.98
+        dropped_names = {nm for nm, _ in fr_phr.dropped_constants}
+        assert {"PVC", "SA_bg"} == dropped_names
+
+        # Матрица 1..4 порядка в phr тоже не включает константу SA_bg
+        ho_phr = cviz.correlation_matrix_higher_order(
+            r, max_degree=3, mixture_scale="phr")
+        assert ho_phr.mixture_scale == "phr"
+        assert not any("SA_bg" in t for t in ho_phr.corr.index)
+
+        # Без phr_spec запрос mixture_scale="phr" даёт явный ValueError
+        r_plain = _make_rich_runner(n=20)
+        assert cviz.can_use_phr_scale(r_plain) is False
+        with pytest.raises(ValueError, match="phr"):
+            cviz.correlation_matrix_factors_responses(r_plain, mixture_scale="phr")
+
 
 class TestBlock3And4PureUiHelpers:
     def test_excluded_and_notes_dataframes(self):

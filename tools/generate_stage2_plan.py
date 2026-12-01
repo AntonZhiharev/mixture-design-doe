@@ -104,6 +104,44 @@ def verify_batch(r, bid: str, X: np.ndarray) -> None:
             assert dist > 1e-5, f"{bid}: duplicate points {i} and {k} (dist={dist})"
 
 
+def _update_sheet_inplace(ws, rows: List[Dict[str, Any]], *, match_by_exp_no: bool = False) -> None:
+    """Обновить значения ячеек существующего листа Excel in-place, сохраняя все
+    стили, ширины, объединения, настройки печати и дополнительные столбцы."""
+    headers = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
+    col_map: Dict[Any, List[int]] = {}
+    for c_idx, h in enumerate(headers, start=1):
+        if h is not None:
+            col_map.setdefault(h, []).append(c_idx)
+
+    if match_by_exp_no:
+        by_no: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            key = row.get("№ опыта")
+            if key is not None:
+                by_no[str(key)] = row
+        for r_idx in range(2, ws.max_row + 1):
+            cell_no = ws.cell(r_idx, 1).value
+            if cell_no is None:
+                continue
+            row = by_no.get(str(cell_no))
+            if row is None:
+                continue
+            for k, val in row.items():
+                if k == "№ опыта":
+                    continue
+                for c_idx in col_map.get(k, ()):
+                    ws.cell(r_idx, c_idx).value = (
+                        None if (isinstance(val, float) and np.isnan(val)) else val
+                    )
+    else:
+        for i, row in enumerate(rows, start=2):
+            for k, val in row.items():
+                for c_idx in col_map.get(k, ()):
+                    ws.cell(i, c_idx).value = (
+                        None if (isinstance(val, float) and np.isnan(val)) else val
+                    )
+
+
 def build_excel(
     r,
     batches: Dict[str, np.ndarray],
@@ -111,7 +149,9 @@ def build_excel(
     *,
     batch_kg: float,
     out_xlsx: Path,
+    preserve_existing: bool = True,
 ) -> None:
+    import openpyxl
     mix_names = list(r.current_schema.mixture_names)
     proc_names = list(r.current_schema.process_names)
     props = list(r.property_names)
@@ -211,6 +251,25 @@ def build_excel(
     )
 
     out_xlsx.parent.mkdir(parents=True, exist_ok=True)
+    if preserve_existing and out_xlsx.exists():
+        wb = openpyxl.load_workbook(out_xlsx)
+        if "План добора" in wb.sheetnames:
+            _update_sheet_inplace(wb["План добора"], plan_rows, match_by_exp_no=True)
+        if "Наряд (навеска кг)" in wb.sheetnames:
+            _update_sheet_inplace(wb["Наряд (навеска кг)"], weigh_batch_rows, match_by_exp_no=True)
+        if "Рецепты (phr)" in wb.sheetnames:
+            _update_sheet_inplace(wb["Рецепты (phr)"], phr_rows, match_by_exp_no=True)
+        if "Расход сырья" in wb.sheetnames:
+            _update_sheet_inplace(wb["Расход сырья"], cons_rows, match_by_exp_no=True)
+        if "Навеска" in wb.sheetnames and not weigh_detail_df.empty:
+            _update_sheet_inplace(
+                wb["Навеска"], weigh_detail_df.to_dict(orient="records"), match_by_exp_no=False
+            )
+        # Лист «Отклики» не трогаем — там пользовательское форматирование,
+        # объединения и дублирующие столбцы «№ опыта» (71..90 без изменений).
+        wb.save(out_xlsx)
+        return
+
     with pd.ExcelWriter(out_xlsx, engine="openpyxl") as xw:
         pd.DataFrame(plan_rows).to_excel(xw, sheet_name="План добора", index=False)
         pd.DataFrame(weigh_batch_rows).to_excel(xw, sheet_name="Наряд (навеска кг)", index=False)

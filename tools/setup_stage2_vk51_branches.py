@@ -83,17 +83,40 @@ def build_goals() -> Dict[str, Dict[str, DesirabilitySpec]]:
 
 def apply_to_runner(r, *, run_cv: bool = True) -> None:
     pb_now = r.current_schema.process_block()
+    mb_now = r.current_schema.mixture_block()
     deltas = {}
     for ax, target_hi in (("T_head", 195.0), ("T_plast", 195.0)):
         j = pb_now.names.index(ax)
         lo_now, hi_now = float(pb_now.lower[j]), float(pb_now.upper[j])
         if hi_now < target_hi - 1e-9:
             deltas[ax] = (lo_now, target_hi)
+    # Разрешить SBM_55 = 0.0 (отдельный SBM_55 убираем, т.к. уже в составе PF711)
+    if "SBM_55" in mb_now.names:
+        j_sbm = mb_now.names.index("SBM_55")
+        if float(mb_now.lower[j_sbm]) > 1e-12:
+            deltas["SBM_55"] = (0.0, float(mb_now.upper[j_sbm]))
     if deltas:
-        mv = r.move_region(deltas, intent="stage2_flow_185_195")
+        mv = r.move_region(deltas, intent="stage2_flow_185_195_no_sbm55")
         print(f"move_region: {mv.move_type} | deltas={deltas} | active_points={len(r._migrated_points())}")
     else:
-        print(f"move_region: already covers 195 °C | active_points={len(r._migrated_points())}")
+        print(f"move_region: already covers 195 °C and SBM_55=0 | active_points={len(r._migrated_points())}")
+
+    # Фиксируем SBM_55 = 0.0 в phr_spec (v2 FIXED node) — сохраняет все остальные phr-правила
+    if r.phr_spec is not None:
+        PhrSpec = type(r.phr_spec)
+        sdicts = r.phr_spec.to_dicts()
+        changed_spec = False
+        for node_d in sdicts.get("nodes", []):
+            if node_d.get("name") == "SBM_55":
+                if node_d.get("role") != "FIXED" or float(node_d.get("value", -1.0)) != 0.0:
+                    node_d.clear()
+                    node_d.update({"name": "SBM_55", "role": "FIXED", "value": 0.0})
+                    changed_spec = True
+        if changed_spec:
+            r.set_phr_spec(PhrSpec.from_dicts(sdicts))
+            print("phr_spec: SBM_55 fixed to 0.0 phr")
+        else:
+            print("phr_spec: SBM_55 already fixed to 0.0 phr")
 
     r.set_process_levels({
         "T_plast": [175.0, 185.0, 190.0, 195.0],
@@ -144,12 +167,12 @@ def apply_to_runner(r, *, run_cv: bool = True) -> None:
     meta = {
         "VK5_1T": (
             "ВК5.1Т (Цветная кромка 0.4–1 мм)",
-            "Универсальный рецепт для цветной кромки 0.4–1 мм. Этап 2, петля 1 (T_head/T_plast 185–195 °C, T_mix=110 °C, rotor_Hz=60 Гц).",
+            "Универсальный рецепт для цветной кромки 0.4–1 мм. Этап 2, петля 1 (T_head/T_plast 185–195 °C, T_mix=110 °C, rotor_Hz=60 Гц, SBM_55=0).",
             ["кромка", "цветная", "0.4-1мм", "ВК5.1Т"],
         ),
         "VK5_1W": (
             "ВК5.1W (Белая кромка 0.4–1 мм)",
-            "Универсальный рецепт для белой кромки 0.4–1 мм. Этап 2, петля 1 (T_head/T_plast 185–195 °C, T_mix=110 °C, rotor_Hz=60 Гц).",
+            "Универсальный рецепт для белой кромки 0.4–1 мм. Этап 2, петля 1 (T_head/T_plast 185–195 °C, T_mix=110 °C, rotor_Hz=60 Гц, SBM_55=0).",
             ["кромка", "белая", "0.4-1мм", "ВК5.1W"],
         ),
     }

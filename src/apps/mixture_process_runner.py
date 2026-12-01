@@ -3081,6 +3081,12 @@ class MixtureProcessRunner:
             raise ValueError(
                 "Дискретные уровни требуют process-блок в схеме "
                 "(process-осей нет — задавать уровни нечему).")
+        cur_pb = self.current_schema.process_block()
+        cur_bounds = (
+            {nm: (float(cur_pb.lower[k]), float(cur_pb.upper[k]))
+             for k, nm in enumerate(cur_pb.names)}
+            if cur_pb is not None else {}
+        )
         names = list(self._full_proc.names)
         out: Dict[str, List[float]] = {}
         for nm, vals in levels.items():
@@ -3090,9 +3096,11 @@ class MixtureProcessRunner:
                     f"Ось '{nm}' не найдена среди process-осей полной схемы "
                     f"{names}.")
             j = names.index(nm)
+            lo_ax, hi_ax = cur_bounds.get(
+                nm, (float(self._full_proc.lower[j]),
+                     float(self._full_proc.upper[j])))
             out[nm] = normalize_levels(
-                vals, lower=float(self._full_proc.lower[j]),
-                upper=float(self._full_proc.upper[j]), name=nm)
+                vals, lower=lo_ax, upper=hi_ax, name=nm)
         # P3.3: ось не может одновременно нести сетку уровней и участвовать
         # в связке — последовательные проекции ломали бы друг друга, а
         # «почти на уровне / почти в полосе» было бы тихой ложью (A0.6).

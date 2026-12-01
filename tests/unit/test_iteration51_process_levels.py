@@ -309,3 +309,16 @@ class TestPersistence:
         state["runner"].pop("process_levels", None)      # сейв до P2.1
         r = cst.runner_from_state(state)
         assert r.process_levels == {}
+
+    def test_levels_after_move_region_roundtrip(self, tmp_path):
+        """После расширения границ через move_region уровни валидируются по current_schema."""
+        r0 = _runner()
+        r0.move_region({"T": (100.0, 220.0)}, intent="extend_upper")
+        r0.set_process_levels({"T": [175.0, 195.0, 220.0], "rpm": RPM_LEVELS})
+        assert r0.process_levels["T"] == [175.0, 195.0, 220.0]
+        cst.save_campaign(r0, str(tmp_path), "lv_moved")
+        r1 = cst.load_campaign(str(tmp_path), "lv_moved")
+        assert r1.process_levels == {"T": [175.0, 195.0, 220.0], "rpm": [400.0, 900.0]}
+        # Уровень за пределами новой области всё равно отклоняется
+        with pytest.raises(ValueError):
+            r1.set_process_levels({"T": [175.0, 230.0]})

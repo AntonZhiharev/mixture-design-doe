@@ -1,4 +1,4 @@
-"""tools/setup_stage2_vk51_branches.py — настройка 2-го этапа (ВК5.1Т и ВК5.1Б).
+"""tools/setup_stage2_vk51_branches.py — настройка 2-го этапа (ВК5.1Т и ВК5.1W).
 
 Идемпотентно готовит рабочий проект ПВХ к 1-й петле 2-го этапа:
   1. Расширяет глобальные границы процесса: T_head -> [140, 195], T_plast -> [165, 195].
@@ -7,7 +7,7 @@
   4. Довключает CV-подтверждённый Output Warping (Gelation, StaticAngleOfRepose,
      UVResistance, Gloss60, Gloss85).
   5. Создаёт/обновляет две продуктовые ветки с субобластью температур [185, 195]
-     и бюджетом по 10 опытов: VK5_1T (цветная кромка) и VK5_1B (белая кромка).
+     и бюджетом по 10 опытов: VK5_1T (цветная кромка) и VK5_1W (белая кромка).
   6. Печатает превью оптимумов x*, прогнозов mean ± std, d_i и binding_report.
 
 Без --apply — dry-run; с --apply — бэкап и запись в campaign.json.
@@ -78,7 +78,7 @@ def build_goals() -> Dict[str, Dict[str, DesirabilitySpec]]:
         "YI_E313":              DesirabilitySpec("min", low=2.0, high=6.5, weight=1.5),
         "WI_CIE":               DesirabilitySpec("max", low=60.0, high=77.0, weight=2.0),
     }
-    return {"VK5_1T": goal_T, "VK5_1B": goal_B}
+    return {"VK5_1T": goal_T, "VK5_1W": goal_B}
 
 
 def apply_to_runner(r, *, run_cv: bool = True) -> None:
@@ -142,14 +142,25 @@ def apply_to_runner(r, *, run_cv: bool = True) -> None:
             "Универсальный рецепт для цветной кромки 0.4–1 мм. Этап 2, петля 1 (T_head/T_plast 185–195 °C).",
             ["кромка", "цветная", "0.4-1мм", "ВК5.1Т"],
         ),
-        "VK5_1B": (
-            "ВК5.1Б (Белая кромка 0.4–1 мм)",
+        "VK5_1W": (
+            "ВК5.1W (Белая кромка 0.4–1 мм)",
             "Универсальный рецепт для белой кромки 0.4–1 мм. Этап 2, петля 1 (T_head/T_plast 185–195 °C).",
-            ["кромка", "белая", "0.4-1мм", "ВК5.1Б"],
+            ["кромка", "белая", "0.4-1мм", "ВК5.1W"],
         ),
     }
 
-    for bid in ("VK5_1T", "VK5_1B"):
+    # Удалить прежний id VK5_1B (заменён на VK5_1W), если он остался в проекте
+    if "VK5_1B" in r.branches:
+        del r.branches["VK5_1B"]
+        for d in (
+            getattr(r, "_branch_cost", None),
+            getattr(r, "_branch_chance", None),
+            getattr(r, "_branch_gate", None),
+        ):
+            if isinstance(d, dict):
+                d.pop("VK5_1B", None)
+
+    for bid in ("VK5_1T", "VK5_1W"):
         bname, bdesc, btags = meta[bid]
         if bid in r.branches:
             br = r.branches[bid]
@@ -169,7 +180,7 @@ def apply_to_runner(r, *, run_cv: bool = True) -> None:
 
 def print_branch_previews(r) -> None:
     pb = r.current_schema.process_block()
-    for bid in ("VK5_1T", "VK5_1B"):
+    for bid in ("VK5_1T", "VK5_1W"):
         print(f"\nOptimizing {bid}...", flush=True)
         res = r.optimize_xbest(bid, n_candidates=2500, refine_iters=250, n_starts=5)
         br = r.branches[bid]
@@ -224,7 +235,8 @@ def main() -> int:
         saved = cst.save_campaign(r, root, name, draft=draft)
         print("Saved:", saved)
         chk = cst.load_campaign(root, name)
-        assert set(chk.branches.keys()) >= {"VK5_1T", "VK5_1B"}
+        assert set(chk.branches.keys()) >= {"VK5_1T", "VK5_1W"}
+        assert "VK5_1B" not in chk.branches
         assert len(chk.excluded_responses_report()) == 2
         assert chk.current_schema.process_block().upper[0] == 195.0
         assert chk.current_schema.process_block().upper[1] == 195.0
